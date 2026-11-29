@@ -35,6 +35,18 @@ EN: dict[str, str] = {
         "The photo didn't come out this time, so I couldn't send it to you. Please try again in a little while.",
     "照片没能确认发送成功，先告诉你一声。":
         "I couldn't confirm the photo was delivered, so I'm letting you know.",
+    "这次没有扣费":
+        "You weren't charged this time",
+    "这张已经生成并扣费 ¥{amount}，但没能发给你":
+        "This one was generated and ¥{amount} was charged, but it couldn't be sent to you",
+    "（错误码 {code}）":
+        " (error code {code})",
+    "照片这次没发成：{detail}。":
+        "The photo didn't go through: {detail}.",
+    "照片已经生成并扣费 ¥{amount}，但还没发出去，正在补发。":
+        "The photo was generated and ¥{amount} was charged, but it hasn't gone out yet; I'm fetching it again.",
+    "之前那张照片其实已经拍好了，当时没发到你这儿，现在补给你。":
+        "That photo from earlier was actually ready but never reached you then; here it is now.",
     "这次钢琴录音暂时没能完成，请稍后再试。":
         "The piano recording couldn't be finished this time. Please try again later.",
     "我听一下":

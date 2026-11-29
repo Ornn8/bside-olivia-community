@@ -277,8 +277,18 @@ class RemoteGeneration:
             error_code = result.get('error_code')
             error_code = (error_code if result['status'] == 'failed' and isinstance(error_code, str)
                           and re.fullmatch(r'[A-Z][A-Z0-9_]{2,63}', error_code) else None)
+            # What this order cost (1130 photo notices): only the settled amount or "not charged" from the service's billing view,
+            # so a failed photo can tell her whether anything was taken.
+            billing = result.get('billing')
+            charge = None
+            if isinstance(billing, dict) and billing.get('price_status') in ('not_charged', 'released'):      # released: the held funds went back
+                charge = {'price_status': 'not_charged'}
+            elif (isinstance(billing, dict) and billing.get('price_status') == 'settled' and type(billing.get('amount_cents')) is int
+                  and 0 < billing['amount_cents'] <= 100000):
+                charge = {'price_status': 'settled', 'amount_cents': billing['amount_cents']}
             return {'task_id': result['task_id'], 'status': result['status'], 'outputs': cleaned,
                     **({'error_code': error_code} if error_code else {}),
+                    **({'charge': charge} if charge else {}),
                     **({'piano_meta': piano_meta} if piano_meta is not None else {}),
                     'stage': result.get('stage', ''), **({'media_plan':plan} if plan is not None else {}),
                     **({'speech':speech} if speech is not None else {}),

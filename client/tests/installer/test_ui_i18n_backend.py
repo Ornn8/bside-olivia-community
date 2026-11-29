@@ -144,11 +144,17 @@ def test_photo_failure_notices():
     from runtime.personal_chat.service import photo_failure_text
 
     balance, other = {"image_error_code": "GPU_INSUFFICIENT_BALANCE"}, {}
-    assert photo_failure_text(balance) == "照片这次没生成成功，没能发给你。Olivia 可用余额不足，请充值后重试。"
-    assert photo_failure_text(other) == "照片这次没生成成功，没能发给你。稍后再试一下。"
+    assert photo_failure_text(balance) == "照片这次没生成成功，没能发给你。Olivia 可用余额不足，请充值后重试。 这次没有扣费（错误码 GPU_INSUFFICIENT_BALANCE）。"
+    assert photo_failure_text(other) == "照片这次没生成成功，没能发给你。稍后再试一下。 这次没有扣费。"
+    charged = {"image_charge": {"price_status": "settled", "amount_cents": 25}, "image_error_code": "GPU_CONNECTION_FAILED"}
+    assert photo_failure_text(charged) == "照片这次没发成：这张已经生成并扣费 ¥0.25，但没能发给你（错误码 GPU_CONNECTION_FAILED）。"
     ui_language.set_language("en")
     assert photo_failure_text(balance).startswith("The photo didn't come out") and "top up" in photo_failure_text(balance)
     assert _no_chinese(photo_failure_text(balance)) and _no_chinese(photo_failure_text(other))
+    assert photo_failure_text(other) == "The photo didn't come out this time, so I couldn't send it to you. Please try again in a little while. You weren't charged this time."
+    assert photo_failure_text(charged) == ("The photo didn't go through: This one was generated and ¥0.25 was charged, but it couldn't be sent to you"
+                                           " (error code GPU_CONNECTION_FAILED).")
+    assert _no_chinese(photo_failure_text(charged))
 
 
 def test_policy_notices_are_translated_when_they_are_the_built_in_ones():

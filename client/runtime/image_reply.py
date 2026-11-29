@@ -5,12 +5,26 @@ import json
 import os
 import re
 from pathlib import Path
+from contextvars import ContextVar
 from datetime import datetime
 
 from runtime import proactive_config
 
 _jobs = {}
 _MAX_FAILURES = 4
+retry_notice = ContextVar('image_retry_notice', default=None)     # 1130: set by the QQ delivery around prepare(); called once a paid photo is being fetched again
+# 1130: a photo the service already generated and charged (the task view says "settled") is fetched again for about an hour
+# instead of 35 seconds, and the user is told once. A result that looks wrong in itself (too small, empty, unreadable) is
+# fetched again only a few times: a fresh download will not make a broken file right.
+_SETTLED_MAX_FAILURES = 13
+_SETTLED_DELAYS = (5, 10, 20, 40, 60, 120, 300, 600, 900, 900, 900, 900)
+_SETTLED_FILE_FAILURES = 3
+_SETTLED_FILE_CODES = {'IMAGE_OUTPUT_INVALID', 'GPU_OUTPUT_INVALID', 'GPU_OUTPUT_EMPTY', 'GPU_RESPONSE_INVALID'}
+
+
+def _settled(row):
+    charge = row.get('image_charge')
+    return isinstance(charge, dict) and charge.get('price_status') == 'settled' and type(charge.get('amount_cents')) is int
 
 
 def _validate_output(path, resolution):
@@ -452,7 +466,7 @@ def start_video_photo_fallback(row):
         row['image_server_request'] = request
 
 
-async def prepare(server, row, content, text, *, channel='letter', on_ready=None):
+async def prepare(server, row, content, text, *, channel='letter', on_ready=None, on_retry=None):
     """Recover the saved request through bounded transient failures, never a new job."""
     if not secondary_photo_allowed(row):
         # No implicit photo may bypass the frozen decision. Record that, or the
@@ -473,6 +487,14 @@ async def prepare(server, row, content, text, *, channel='letter', on_ready=None
         await _prepare_once(server, row, content, text, channel=channel, on_ready=on_ready)
         if row.get('image_status') != 'RETRY_PENDING':
             return
+        hook = on_retry or retry_notice.get()
+        if hook is not None and row.pop('image_retry_notice_due', False):
+            try:                                    # 1130: charged and being fetched again: tell her once (the hook sends at most once per row)
+                await hook()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - the notice is not the photo: never fail the retry because it could not be sent
+                pass
 
 
 async def _prepare_once(server, row, content, text, *, channel='letter', on_ready=None):
@@ -512,6 +534,9 @@ async def _prepare_once(server, row, content, text, *, channel='letter', on_read
             facts['image_cloud_status'] = task['status']
         from runtime.diagnostics.photo import project_photo
         changes = project_photo(facts)
+        charge = task.get('charge')
+        if isinstance(charge, dict) and row.get('image_charge') != charge:
+            changes = {**changes, 'image_charge': charge}     # 1130: what this photo cost, for the failure notice
         if any(row.get(key) != value for key, value in changes.items()):
             row.update(changes)
             server._persist_store_state()
@@ -641,14 +666,23 @@ async def _prepare_once(server, row, content, text, *, channel='letter', on_read
         raise
     except Exception as exc:
         failures = row.get('image_generation_failures', 0) + 1
-        retry = _retryable(exc) and failures < _MAX_FAILURES
         from runtime.reply.companion_decision import ERROR_CODES as JEV_ERROR_CODES
         code = getattr(exc, 'code', None) or (str(exc) if isinstance(exc, ValueError)
             and (str(exc).startswith('IMAGE_') or str(exc) in JEV_ERROR_CODES) else 'IMAGE_GENERATION_FAILED')
+        settled = _settled(row)
+        if not settled:
+            retry = _retryable(exc) and failures < _MAX_FAILURES
+        elif code in _SETTLED_FILE_CODES:
+            retry = failures < _SETTLED_FILE_FAILURES
+        else:
+            retry = _retryable(exc) and failures < _SETTLED_MAX_FAILURES
         row.update(image_status='RETRY_PENDING' if retry else 'FAILED', image_error_code=code,
                    image_generation_failures=failures)
         if retry:
-            row['image_retry_at'] = datetime.now().timestamp() + min(60, 5 * 2 ** (failures - 1))
+            delay = _SETTLED_DELAYS[min(failures, len(_SETTLED_DELAYS)) - 1] if settled else min(60, 5 * 2 ** (failures - 1))
+            row['image_retry_at'] = datetime.now().timestamp() + delay
+            if settled:
+                row['image_retry_notice_due'] = True
     finally:
         if receipt is not None and receipt.is_file():
             row['image_receipt_required'] = True
