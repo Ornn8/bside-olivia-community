@@ -1795,6 +1795,7 @@ def install_personal_chat(app, server):
                 service.resume_speech(channel, send)
                 service.resume_media(channel, send)
                 if channel in service.bindings and channel in selected_channels(server):
+                    service.start_photo_revival(channel, send)      # 1130: photos generated and charged but never fetched, now and every hour
                     # A restart must not wait for the user to speak before she may initiate again.
                     from .events import PersonalMessage
                     initiative.restore(PersonalMessage(channel, *service.bindings[channel],

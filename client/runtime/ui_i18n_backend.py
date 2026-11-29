@@ -45,6 +45,8 @@ EN: dict[str, str] = {
         "The photo didn't go through: {detail}.",
     "照片已经生成并扣费 ¥{amount}，但还没发出去，正在补发。":
         "The photo was generated and ¥{amount} was charged, but it hasn't gone out yet; I'm fetching it again.",
+    "之前那张照片其实已经拍好了，当时没发到你这儿，现在补给你。":
+        "That photo from earlier was actually ready but never reached you then; here it is now.",
     "这次钢琴录音暂时没能完成，请稍后再试。":
         "The piano recording couldn't be finished this time. Please try again later.",
     "我听一下":

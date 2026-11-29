@@ -116,6 +116,20 @@ def photo_error_words(row):
     return tr('（错误码 {code}）', code=code) if isinstance(code, str) and re.fullmatch(r'[A-Z][A-Z0-9_]{0,95}', code) else ''
 
 
+# 1130: photos the service generated and charged but this client never got (marked FAILED before 2.5.28) are fetched once more, at
+# start-up and then every hour, for 7 days; what arrives is sent after one line. One revival per photo, three tries of it at most
+# (a try that failed on the network is repeated an hour later; a result that cannot be used is given up at once and never mentioned).
+REVIVE_WINDOW_S = 7 * 86400
+REVIVE_EVERY_S = 3600
+REVIVE_ROUNDS = 3
+REVIVE_TRANSIENT = frozenset({'GPU_CONNECT_FAILED', 'GPU_CONNECTION_TIMEOUT', 'GPU_CONNECTION_FAILED', 'GPU_DOWNLOAD_FAILED',
+                              'GPU_QUEUE_FULL', 'GPU_REQUEST_FAILED'})
+
+
+def photo_revive_text():
+    return tr('之前那张照片其实已经拍好了，当时没发到你这儿，现在补给你。')
+
+
 def photo_retry_text(row):
     """1130: the one line she is told when a photo the service already generated and charged could not be fetched or checked
     here and is being fetched again; '' when nothing was charged (nothing to say yet)."""
@@ -172,6 +186,7 @@ class PersonalChatService:
         self.photo = photo
         self.prepare_photo = prepare_photo
         self.photo_tasks = {}
+        self.revive_tasks = {}
         self.photo_slots = asyncio.Semaphore(2)
         self.speech = speech
         self.default_voice = default_voice
@@ -977,6 +992,90 @@ class PersonalChatService:
                                     row.get('content', ''), tuple(sources.items()))
             correlated = send.for_exchange(event) if callable(getattr(send, 'for_exchange', None)) else send
             self._schedule_photo(row, correlated)
+
+    # --- 1130 photos fetched again after the fact ---------------------------------------------------------------------------
+    def start_photo_revival(self, channel, send):
+        """At start-up (the connection is ready) and then every hour: see ``revive_photos``. A new connection replaces the old loop."""
+        old = self.revive_tasks.pop(channel, None)
+        if old is not None and not old.done():
+            old.cancel()
+        async def loop():
+            while True:
+                try:
+                    await self.revive_photos(channel, send)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 - the next pass tries again
+                    logging.getLogger(__name__).exception('PHOTO_REVIVAL_PASS_FAILED')
+                await asyncio.sleep(REVIVE_EVERY_S)
+        self.revive_tasks[channel] = asyncio.create_task(loop())
+
+    def _revivable(self, row, channel, binding, cutoff):
+        return (row.get('channel') == channel and row.get('binding_id') == binding
+                and row.get('image_status') == 'FAILED' and row.get('image_cloud_status') == 'succeeded'
+                and row.get('image_receipt_required') is True and isinstance(row.get('image_cloud_task_id'), str)
+                and row.get('image_revive') in (None, 'TRYING') and row.get('image_revive_rounds', 0) < REVIVE_ROUNDS
+                and row.get('image_delivery_status') not in {'SENDING', 'UNKNOWN', 'DELIVERED'}
+                and not row.get('superseded_by') and float(row.get('created_at', 0) or 0) >= cutoff)
+
+    async def revive_photos(self, channel, send):
+        """Photos of the last 7 days that the service generated and charged (the client last saw the task succeeded, and kept the
+        receipt) but that this client marked FAILED without ever having them: fetched once more, one line, the photo. -> how many sent."""
+        if channel != 'qq' or channel not in self.bindings or not callable(self.prepare_photo) or not callable(getattr(send, 'image', None)):
+            return 0
+        if callable(getattr(send, 'is_available', None)) and not send.is_available():
+            return 0
+        account, owner = self.bindings[channel]
+        binding = PersonalMessage(channel, account, owner, '', '').binding_id
+        cutoff = datetime.now().timestamp() - REVIVE_WINDOW_S
+        sent = 0
+        for row in [r for r in self.rows if self._revivable(r, channel, binding, cutoff)]:
+            if row.get('letter_id') in self.photo_tasks:
+                continue
+            if await self._revive_one(row, send):
+                sent += 1
+        return sent
+
+    async def _revive_one(self, row, send):
+        row['image_revive'] = 'TRYING'
+        row['image_revive_rounds'] = row.get('image_revive_rounds', 0) + 1
+        await persist_state(self.persist)
+        work = dict(row)  # the fetch runs on a copy: the turn's own record (reply, memory, world) stays as it was
+        for key in ('image_error_code', 'image_retry_at', 'prepared_image'):
+            work.pop(key, None)
+        work.update(image_status='RETRY_PENDING', image_retry_at=0, image_generation_failures=0, image_retry_notice='REVIVE')
+        try:
+            async with self.photo_slots:
+                await self.prepare_photo(work, send)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            work.update(image_status='FAILED', image_error_code=work.get('image_error_code') or 'IMAGE_GENERATION_FAILED')
+        if work.get('image_status') != 'COMPLETED' or not work.get('prepared_image'):
+            code = work.get('image_error_code')
+            row['image_revive_code'] = code if isinstance(code, str) else 'IMAGE_GENERATION_FAILED'
+            if not (code in REVIVE_TRANSIENT and row['image_revive_rounds'] < REVIVE_ROUNDS):
+                row['image_revive'] = 'GAVE_UP'      # never mentioned to her: the last word about this photo was already said
+            await persist_state(self.persist)
+            return False
+        if callable(getattr(send, 'is_available', None)) and not send.is_available():
+            row['image_revive_rounds'] -= 1          # the connection dropped while fetching: not a try
+            await persist_state(self.persist)
+            return False
+        await delivery_notice(row, send, self.persist, 'image_revive_notice', photo_revive_text())
+        row['image_revive'] = 'SENDING'
+        await persist_state(self.persist)
+        try:
+            receipt = await send.image(work['prepared_image'])
+            if isinstance(receipt, bool) or not isinstance(receipt, (str, int)) or not str(receipt):
+                raise RuntimeError('QQ_SEND_UNCONFIRMED')
+        except BaseException:
+            row['image_revive'] = 'UNKNOWN'          # never resent: it may already be on her screen
+            await persist_state(self.persist)
+            raise
+        row.update(image_revive='DONE', image_revive_receipt=str(receipt), image_revived_at=datetime.now().timestamp())
+        await persist_state(self.persist)
+        return True
 
     def _schedule_speech(self,row,send):
         key=row['letter_id']
