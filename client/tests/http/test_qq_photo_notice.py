@@ -87,13 +87,13 @@ def test_only_a_requested_photo_announces_that_it_failed(monkeypatch, primary):
         service._schedule_photo(row, send)
         await asyncio.gather(*service.photo_tasks.values())
         # A casual snapshot that did not come out is simply not sent.
-        assert messages == (['照片这次没生成成功，没能发给你。稍后再试一下。'] if primary else [])
+        assert messages == (['照片这次没生成成功，没能发给你。稍后再试一下。 这次没有扣费。'] if primary else [])      # 1130: nothing was submitted, so nothing charged
     asyncio.run(scenario())
 
 
 @pytest.mark.parametrize(('error_code', 'expected'), [
-    ('GPU_INSUFFICIENT_BALANCE', '照片这次没生成成功，没能发给你。Olivia 可用余额不足，请充值后重试。'),
-    ('IMAGE_GENERATION_FAILED', '照片这次没生成成功，没能发给你。稍后再试一下。'),
+    ('GPU_INSUFFICIENT_BALANCE', '照片这次没生成成功，没能发给你。Olivia 可用余额不足，请充值后重试。 这次没有扣费（错误码 GPU_INSUFFICIENT_BALANCE）。'),
+    ('IMAGE_GENERATION_FAILED', '照片这次没生成成功，没能发给你。稍后再试一下。 这次没有扣费（错误码 IMAGE_GENERATION_FAILED）。'),
 ])
 def test_requested_photo_failure_tells_the_user_to_top_up_only_for_a_refused_balance(monkeypatch, error_code, expected):
     monkeypatch.setattr('runtime.image_reply.is_companion_image', lambda row: True)

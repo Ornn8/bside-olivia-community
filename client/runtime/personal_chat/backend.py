@@ -1268,10 +1268,20 @@ async def share_moment_video(server, row):
 
 
 async def prepare_chat_photo(server, row, send):
-    from runtime.image_reply import prepare
+    from runtime.image_reply import prepare, is_companion_image, retry_notice
     from runtime import contact_context
-    with contact_context.using(row.get('contact_id')):
-        await prepare(server, row, row.get('content', ''), row['reply_text'], channel='qq')
+    from runtime.personal_chat.service import photo_notice, photo_retry_text
+    async def on_retry():
+        # 1130: a photo she asked for that the service already generated and charged, fetched again: say so once
+        text = photo_retry_text(row)
+        if text and is_companion_image(row) and callable(send):
+            await photo_notice(row, send, lambda: persist_chat(server), 'retry', text)
+    token = retry_notice.set(on_retry)
+    try:
+        with contact_context.using(row.get('contact_id')):
+            await prepare(server, row, row.get('content', ''), row['reply_text'], channel='qq')
+    finally:
+        retry_notice.reset(token)
 
 
 async def deliver_photo(server, row, send):

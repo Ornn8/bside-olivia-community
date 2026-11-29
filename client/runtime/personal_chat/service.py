@@ -92,11 +92,52 @@ async def photo_notice(row, send, persist, kind, text):
     await delivery_notice(row, send, persist, 'image_' + kind + '_notice', text)
 
 
+def photo_money_words(row):
+    """1130: what a failed photo cost, as the failure notice says it. Charged (the service settled it before the photo
+    could be delivered): the amount; known not charged (never submitted, failed or cancelled, held funds released): say
+    so; not known: nothing. -> (text, charged_cents)."""
+    charge = row.get('image_charge')
+    if isinstance(charge, dict) and charge.get('price_status') == 'settled' and type(charge.get('amount_cents')) is int:
+        cents = charge['amount_cents']
+        return tr('这张已经生成并扣费 ¥{amount}，但没能发给你', amount=f'{cents // 100}.{cents % 100:02d}'), cents
+    if ((isinstance(charge, dict) and charge.get('price_status') == 'not_charged')
+            or row.get('image_cloud_status') in ('failed', 'cancelled')
+            or not (row.get('image_cloud_status') or row.get('image_cloud_task_id'))):      # never got an answer from the service: nothing was held
+        return tr('这次没有扣费'), 0
+    return '', 0
+
+
+def _stop():
+    return '.' if ui_language.current() == ui_language.ENGLISH else '。'
+
+
+def photo_error_words(row):
+    code = row.get('image_error_code')
+    return tr('（错误码 {code}）', code=code) if isinstance(code, str) and re.fullmatch(r'[A-Z][A-Z0-9_]{0,95}', code) else ''
+
+
+def photo_retry_text(row):
+    """1130: the one line she is told when a photo the service already generated and charged could not be fetched or checked
+    here and is being fetched again; '' when nothing was charged (nothing to say yet)."""
+    charge = row.get('image_charge')
+    if isinstance(charge, dict) and charge.get('price_status') == 'settled' and type(charge.get('amount_cents')) is int:
+        cents = charge['amount_cents']
+        return tr('照片已经生成并扣费 ¥{amount}，但还没发出去，正在补发。', amount=f'{cents // 100}.{cents % 100:02d}')
+    return ''
+
+
 def photo_failure_text(row):
-    """A refused balance needs a top-up, not a "try again later" hint."""
+    """A refused balance needs a top-up, not a "try again later" hint. 1130: the error code and what was taken go with it
+    (a failed photo tells her the reason, the code, and whether she was charged)."""
+    money, charged = photo_money_words(row)
+    detail = money + photo_error_words(row)
+    if charged:  # generated and paid, only the delivery failed: no "try again" (that would be a second charge)
+        return tr('照片这次没发成：{detail}。', detail=detail)
     if row.get('image_error_code') == 'GPU_INSUFFICIENT_BALANCE':
-        return tr('照片这次没生成成功，没能发给你。Olivia 可用余额不足，请充值后重试。')
-    return tr('照片这次没生成成功，没能发给你。稍后再试一下。')
+        text = tr('照片这次没生成成功，没能发给你。Olivia 可用余额不足，请充值后重试。')
+    else:
+        text = tr('照片这次没生成成功，没能发给你。稍后再试一下。')
+    return text + (' ' + detail + _stop() if detail else '')
 
 
 async def delivery_notice(row, send, persist, key, text):
@@ -901,8 +942,9 @@ class PersonalChatService:
                                letter_status='FAILED', error_code='PERSONAL_CHAT_IMAGE_UNAVAILABLE')
                 await persist_state(self.persist)
                 if primary_image and row.get('image_delivery_status') != 'DELIVERED':
+                    detail = photo_money_words(row)[0] + photo_error_words(row)       # 1130: the code, and whether it was charged
                     await photo_notice(row, send, self.persist, 'failure',
-                        tr('照片没能确认发送成功，先告诉你一声。'))
+                        tr('照片没能确认发送成功，先告诉你一声。') + (' ' + detail + _stop() if detail else ''))
         async def scheduled():
             try:
                 async with self.photo_slots:
