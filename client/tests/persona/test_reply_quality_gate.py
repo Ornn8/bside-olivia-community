@@ -834,3 +834,78 @@ def test_confirmed_fact_removal_can_keep_a_complete_short_reply() -> None:
         rewriter=_Rewriter(final_text))
     assert result.status is QualityGateStatus.ACCEPTED_WITH_WARNINGS
     assert result.text == '好。'
+
+
+def _close_claim(text: str, sentence: str, claim_id: str) -> IntimacyClaim:
+    start = text.index(sentence)
+    return IntimacyClaim(claim_id, IntimacyTier.CLOSE_CONTACT, start, start + len(sentence))
+
+
+@pytest.mark.parametrize("ceiling", (IntimacyTier.NONE, IntimacyTier.CLOSE_CONTACT))
+def test_unsolicited_contact_sentence_is_cut_without_a_rewrite(ceiling) -> None:
+    # 2026-12-11: the rewrite kept the hug every time and whole letters were dropped after billing.
+    candidate = "今天下雨了。我从背后抱住你。晚安。"
+    claim = _close_claim(candidate, "我从背后抱住你", "contact:s1")
+    reviewer = _Reviewer(_pass_review(intimacy_claims=(claim,)))
+
+    result = run_reply_quality_gate(
+        candidate, _context(intimacy_ceiling=ceiling), reviewer=reviewer, rewriter=_NeverRewrite(),
+    )
+
+    assert result.status is QualityGateStatus.ACCEPTED_WITH_WARNINGS
+    assert result.text == "今天下雨了。晚安。"
+    assert "UNSOLICITED_INTIMACY" in result.violation_codes
+    assert result.reviewer_calls == 1 and result.rewrite_calls == 0
+
+
+def test_requested_contact_within_ceiling_is_kept() -> None:
+    candidate = "今天下雨了。我从背后抱住你。晚安。"
+    claim = _close_claim(candidate, "我从背后抱住你", "contact:s1")
+    result = run_reply_quality_gate(
+        candidate, _context(intimacy_ceiling=IntimacyTier.CLOSE_CONTACT),
+        reviewer=_Reviewer(_pass_review(intimacy_request=IntimacyRequest.REQUESTED, intimacy_claims=(claim,))),
+        rewriter=_NeverRewrite(),
+    )
+    assert result.status is QualityGateStatus.ACCEPTED
+    assert result.text == candidate
+
+
+def test_contact_cut_is_not_used_when_the_reviewer_found_something_else() -> None:
+    candidate = "今天下雨了。我从背后抱住你。晚安。"
+    claim = _close_claim(candidate, "我从背后抱住你", "contact:s1")
+    first = ReviewResult(
+        ReviewStatus.COMPLETED, ReviewVerdict.REWRITE,
+        (ReviewerViolation("MEMORY_FABRICATION", "hard", 0, 5),),
+        ReviewerScores(80, 80, 80, 80), IntimacyRequest.NONE, (claim,),
+    )
+    rewriter = _Rewriter("今天下雨了。晚安。")
+    result = run_reply_quality_gate(
+        candidate, _context(), reviewer=_Reviewer(first, _pass_review()), rewriter=rewriter,
+    )
+    assert rewriter.calls == 1
+    assert result.status is QualityGateStatus.ACCEPTED
+
+
+def test_contact_left_in_the_rewrite_is_cut_instead_of_blocking() -> None:
+    # The whole first candidate is the claim, so only the rewrite can be cut.
+    candidate = "我抱住你。"
+    rewritten = "外面在下雨。我还是抱住你。明天见。"
+    reviewer = _Reviewer(
+        _pass_review(intimacy_claims=(_close_claim(candidate, "我抱住你", "contact:a"),)),
+        _pass_review(intimacy_claims=(_close_claim(rewritten, "我还是抱住你", "contact:b"),)),
+    )
+    result = run_reply_quality_gate(candidate, _context(), reviewer=reviewer, rewriter=_Rewriter(rewritten))
+    assert result.status is QualityGateStatus.ACCEPTED_WITH_WARNINGS
+    assert result.text == "外面在下雨。明天见。"
+    assert result.rewrite_calls == 1 and result.reviewer_calls == 2
+
+
+def test_contact_cut_never_applies_to_length_bound_video_text() -> None:
+    candidate = "今天下雨了。我从背后抱住你。晚安。"
+    claim = _close_claim(candidate, "我从背后抱住你", "contact:s1")
+    rewriter = _Rewriter("今天下雨了。晚安。")
+    run_reply_quality_gate(
+        candidate, _video_context(), reviewer=_Reviewer(_pass_review(intimacy_claims=(claim,)), _pass_review()),
+        rewriter=rewriter,
+    )
+    assert rewriter.calls == 1

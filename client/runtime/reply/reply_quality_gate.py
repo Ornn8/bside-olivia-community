@@ -30,7 +30,42 @@ def _without_unsupported_facts(text, violations, mode, intimacy_claims=()):
             item.code != 'MEMORY_FABRICATION' or not 0 <= item.start < item.end <= len(text)
             for item in violations):
         return None
-    spans = whole_paragraph_spans(text, fact_sentence_spans(text, ((item.start, item.end) for item in violations)))
+    return _without_sentences(text, ((item.start, item.end) for item in violations), intimacy_claims)
+
+
+# Contact claims the reviewer located exactly: the sentence can go without asking for another generation.
+_INTIMACY_CODES = frozenset({'UNSOLICITED_INTIMACY', 'INTIMACY_EXCEEDS_GRANT'})
+
+
+def _without_intimacy_claims(text, violations, mode, intimacy_claims=()):
+    """Remove the sentences holding an unsolicited or over-grant contact claim.
+
+    2026-12-11: a qwen rewrite kept the hug 6 times out of 6, so whole letters were
+    dropped (and paid for) when cutting one sentence would have kept the reply.
+    """
+    if mode not in _TRIMMABLE_MODES or not violations or any(
+            getattr(item.code, 'value', item.code) not in _INTIMACY_CODES
+            or not 0 <= item.start < item.end <= len(text)
+            for item in violations):
+        return None
+    return _without_sentences(text, ((item.start, item.end) for item in violations), intimacy_claims)
+
+
+def _intimacy_only_repair(text, context, deterministic, review, intimacy_claims):
+    """(text, claims) with the contact sentences cut, when nothing else needs fixing; else None."""
+    if (review.status is not ReviewStatus.COMPLETED or deterministic.passed
+            or not all(getattr(item.code, 'value', item.code) in _INTIMACY_CODES
+                       for item in deterministic.violations)
+            or not all(item.severity == 'soft' and item.code in SOFT_STYLE_CODES for item in review.violations)):
+        return None
+    repaired = _without_intimacy_claims(text, deterministic.violations, context.mode, intimacy_claims)
+    if repaired is None or not scan_reply(repaired[0], context, intimacy_claims=repaired[1]).passed:
+        return None
+    return repaired
+
+
+def _without_sentences(text, ranges, intimacy_claims=()):
+    spans = whole_paragraph_spans(text, fact_sentence_spans(text, ranges))
     keep, cursor = [], 0
     for start, end in spans:
         keep.append(text[cursor:start])
@@ -244,6 +279,11 @@ def run_reply_quality_gate(
             reviewer_calls=1,
             rewrite_calls=0,
         )
+    intimacy_repair = _intimacy_only_repair(candidate, reviewed_context, deterministic, review,
+                                            effective_intimacy_claims)
+    if intimacy_repair is not None:
+        return QualityGateResult(QualityGateStatus.ACCEPTED_WITH_WARNINGS, intimacy_repair[0], initial_codes,
+                                 deterministic_checks=2, reviewer_calls=1, rewrite_calls=0)
     try:
         confirmed_evidence = _confirmed_rewrite_evidence(
             reviewer,
@@ -402,6 +442,9 @@ def run_reply_quality_gate(
     )
     if trimmed is not None and not scan_reply(trimmed[0], reviewed_context, intimacy_claims=trimmed[1]).passed:
         trimmed = None
+    if trimmed is None:
+        trimmed = _intimacy_only_repair(rewritten, reviewed_context, final_deterministic, final_review,
+                                        final_review.intimacy_claims or ())
     if trimmed is not None:
         rewritten, status = trimmed[0], QualityGateStatus.ACCEPTED_WITH_WARNINGS
     elif final_deterministic.passed and final_review.status is ReviewStatus.COMPLETED and final_review.violations and all(
