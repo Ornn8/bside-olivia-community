@@ -509,6 +509,19 @@ def stage(stage, status, *, duration_ms=None, error=None):
     if fields: emit(stage, status, duration_ms=duration_ms, error=error, **fields)
 
 
+def quality_block_code(error, violation_codes=()):
+    """A blocked reply reports its own reason code, not UNKNOWN (12-11: the server saw only UNKNOWN)."""
+    from .quality_codes import QUALITY_VIOLATION_CODES
+    for code in (error, f'PERSONAL_CHAT_{error}' if error else None):
+        if code in ERROR_CODES:
+            return code
+    for code in violation_codes or ():
+        code = getattr(code, 'value', code)
+        if code in QUALITY_VIOLATION_CODES:
+            return 'PERSONAL_CHAT_REPLY_QUALITY_' + code
+    return 'PERSONAL_CHAT_REPLY_QUALITY_BLOCKED'
+
+
 async def measure(name, work):
     started = time.monotonic()
     stage(name, 'started')
@@ -520,6 +533,6 @@ async def measure(name, work):
         raise
     error = getattr(result, 'error_code', None)
     if name == 'validation' and getattr(result, 'accepted', True) is False:
-        error = error or 'REPLY_QUALITY_BLOCKED'
+        error = quality_block_code(error, getattr(result, 'violation_codes', ()))
     stage(name, 'failed' if error else 'ok', duration_ms=int((time.monotonic() - started) * 1000), error=error)
     return result

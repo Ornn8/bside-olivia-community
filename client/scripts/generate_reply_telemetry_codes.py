@@ -24,6 +24,8 @@ def codes():
     fixed = {node.value for node in ast.walk(source) if isinstance(node, ast.Constant)
              and isinstance(node.value, str) and re.fullmatch(r'[A-Z][A-Z0-9_]*[A-Z0-9]', node.value)}
     result.update(_generation_failure_code(code) for code in fixed | CODES | REWRITE_ERROR_CODES)
+    from runtime.diagnostics.quality_codes import QUALITY_VIOLATION_CODES
+    result.update('PERSONAL_CHAT_REPLY_QUALITY_' + code for code in QUALITY_VIOLATION_CODES)
     return sorted(result)
 
 
