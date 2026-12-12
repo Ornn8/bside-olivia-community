@@ -223,3 +223,14 @@ def test_unreadable_account_key_does_not_block_application_startup(tmp_path, mon
     mount(app,SimpleNamespace(_config_root=tmp_path),stored_key,None)
     assert telemetry._collector is None
     assert app.cleanup_ctx
+
+
+def test_blocked_reply_reports_its_violation_code():
+    from runtime.diagnostics import reply_telemetry as telemetry
+    from runtime.diagnostics.telemetry_codes import ERROR_CODES
+    code = telemetry.quality_block_code(None, ('UNSOLICITED_INTIMACY', 'STYLE_DRIFT'))
+    assert code == 'PERSONAL_CHAT_REPLY_QUALITY_UNSOLICITED_INTIMACY' and code in ERROR_CODES
+    assert telemetry.quality_block_code(None, ()) == 'PERSONAL_CHAT_REPLY_QUALITY_BLOCKED'
+    assert telemetry.quality_block_code(None, ('NOT_A_CODE',)) == 'PERSONAL_CHAT_REPLY_QUALITY_BLOCKED'
+    assert telemetry.quality_block_code('REWRITE_FAILED', ('UNSOLICITED_INTIMACY',)) == 'PERSONAL_CHAT_REWRITE_FAILED'
+    assert telemetry.error_group('PERSONAL_CHAT_REPLY_QUALITY_UNSOLICITED_INTIMACY') == 'validation'
