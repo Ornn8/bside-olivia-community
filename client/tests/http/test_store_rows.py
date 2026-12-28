@@ -2,6 +2,7 @@
 history into text twice and back once, and the memory outbox read the file twice every five seconds."""
 import asyncio
 import json
+import os
 import threading
 import time
 
@@ -282,6 +283,199 @@ def test_a_file_that_could_not_be_read_is_never_written_over(server, tmp_path):
     with pytest.raises(server.StoreStateUnavailable):
         asyncio.run(server._persist_store_state_async())
     assert (tmp_path / 'state.json').read_text(encoding='utf-8') == '{"letters": ['
+
+
+def held(server, monkeypatch, tries):
+    """state.json is held by another program for this many reads (a virus scan, a backup tool)."""
+    reads, read_file = [], server._read_store_state
+    def reader(path):
+        if path.name == 'state.json':
+            reads.append(path)
+            if len(reads) <= tries:
+                raise PermissionError(13, 'held by another program')
+        return read_file(path)
+    monkeypatch.setattr(server, '_read_store_state', reader)
+    return reads
+
+
+def two_versions(server, tmp_path):
+    """The backup is one message behind the store."""
+    server.store.personal_chats[:] = chats(2)
+    server._persist_store_state()
+    older = (tmp_path / 'state.json').read_bytes()
+    server.store.personal_chats[:] = chats(3)
+    server._persist_store_state()
+    (tmp_path / 'state.json.bak').write_bytes(older)
+    server.store.personal_chats = []
+    return (tmp_path / 'state.json').read_bytes(), older
+
+
+def test_a_file_held_for_a_moment_is_not_replaced_by_the_older_backup(server, monkeypatch, tmp_path):
+    newest, _ = two_versions(server, tmp_path)
+    reads = held(server, monkeypatch, 2)
+    server._load_store_state(waits=(0, 0, 0))
+    assert len(reads) == 3 and len(server.store.personal_chats) == 3 and server._store_state_error_code is None
+    assert (tmp_path / 'state.json').read_bytes() == newest
+    assert sorted(path.name for path in tmp_path.glob('state.json*')) == ['state.json', 'state.json.bak']
+
+
+def test_a_file_that_cannot_be_read_is_kept_when_the_backup_takes_its_place(server, monkeypatch, tmp_path):
+    newest, older = two_versions(server, tmp_path)
+    held(server, monkeypatch, 4)
+    server._load_store_state(waits=(0, 0, 0))
+    assert len(server.store.personal_chats) == 2 and server._store_state_error_code is None
+    assert json.loads((tmp_path / 'state.json').read_bytes()) == json.loads(older)
+    kept, = tmp_path.glob('state.json.unreadable-*')
+    assert kept.read_bytes() == newest
+
+
+def test_a_damaged_file_is_kept_too_and_stays_in_place_while_the_disk_is_full(server, monkeypatch, tmp_path):
+    two_versions(server, tmp_path)
+    (tmp_path / 'state.json').write_bytes(b'{"letters": [')
+    original = server._atomic_write_store_file
+    def full_disk(path, data):
+        raise server.StoreStateUnavailable(server.StoreStateUnavailable.code)
+    monkeypatch.setattr(server, '_atomic_write_store_file', full_disk)
+    server._load_store_state()
+    assert (tmp_path / 'state.json').read_bytes() == b'{"letters": [' and not [*tmp_path.glob('*.unreadable-*')]
+    with pytest.raises(server.StoreStateUnavailable):    # the backup was read, but letters stay closed
+        server._require_store_state_available()
+    monkeypatch.setattr(server, '_atomic_write_store_file', original)
+    upkeep(server)                                       # room again: opened without a restart
+    assert server._store_state_error_code is None and len(read(tmp_path / 'state.json')['personal_chats']) == 2
+    kept, = tmp_path.glob('state.json.unreadable-*')
+    assert kept.read_bytes() == b'{"letters": ['
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Windows file sharing')
+def test_a_file_another_program_really_holds_is_left_alone_and_read_once_it_lets_go(server, tmp_path):
+    import ctypes
+    newest, older = two_versions(server, tmp_path)
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.CreateFileW.restype = ctypes.c_void_p
+    handle = kernel.CreateFileW(str(tmp_path / 'state.json'), 0x80000000, 0, None, 3, 0, None)   # shared with nobody
+    assert handle not in (None, ctypes.c_void_p(-1).value)
+    try:
+        server._load_store_state(waits=(0, 0))
+        chat_service_rows = server.store.personal_chats     # the service starts after this and keeps the list
+        with pytest.raises(server.StoreStateUnavailable):
+            server._persist_store_state()
+        chat_service_rows.append({'letter_id': 'came-meanwhile', 'content': '在吗'})
+    finally:
+        kernel.CloseHandle(ctypes.c_void_p(handle))
+    assert (tmp_path / 'state.json').read_bytes() == newest and not [*tmp_path.glob('*.unreadable-*')]
+    upkeep(server)
+    assert server.store.personal_chats is chat_service_rows and server._store_state_error_code is None
+    chat_service_rows.append({'letter_id': 'later', 'content': '还在'})
+    server._persist_store_state()
+    assert [row['letter_id'] for row in read(tmp_path / 'state.json')['personal_chats']] == [
+        'chat-0', 'chat-1', 'chat-2', 'came-meanwhile', 'later']
+
+
+def send_letter(server, content):
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    async def send():
+        app = web.Application()
+        app.router.add_route('*', '/{tail:.*}', server.handler)
+        async with TestClient(TestServer(app, access_log=None)) as client:
+            response = await client.post('/toy/letter/send', json={'content': content})
+            return response.status, await response.json()
+    return asyncio.run(send())
+
+
+def test_chats_that_come_after_a_letter_failed_on_a_full_disk_are_in_the_file_and_there_after_a_restart(
+        server, monkeypatch, tmp_path):
+    from runtime.personal_chat.events import PersonalMessage
+    from runtime.personal_chat.service import PersonalChatService
+    monkeypatch.setattr(server, '_schedule_reply_job', lambda *args, **kwargs: None)
+    server.store.personal_chats[:] = chats(2)
+    server._persist_store_state()
+    async def unused(*args):
+        raise AssertionError('nothing is answered here')
+    def chat_service():
+        return PersonalChatService(server.store.personal_chats, server._persist_store_state_async, unused, unused,
+                                   {'qq': ('a', 'owner')})
+    service, original = chat_service(), server._atomic_write_store_file
+    def message(number):
+        return PersonalMessage('qq', 'a', 'owner', f'm{number}', f'第{number}条')
+    def full_disk(path, data):
+        raise server.StoreStateUnavailable(server.StoreStateUnavailable.code)
+    monkeypatch.setattr(server, '_atomic_write_store_file', full_disk)
+    assert send_letter(server, 'a letter on a full disk')[0] == 503
+    for number in (1, 2, 3):
+        with pytest.raises(server.StoreStateUnavailable):
+            asyncio.run(service.ingest(message(number)))
+    monkeypatch.setattr(server, '_atomic_write_store_file', original)
+    upkeep(server)                                        # room again, and nobody writes anything
+    came = ['第1条', '第2条', '第3条']
+    assert [row['content'] for row in read(tmp_path / 'state.json')['personal_chats'][2:]] == came
+    asyncio.run(service.ingest(message(4)))               # the running service still adds to the list that is saved
+    server.store = server.Store()
+    server._load_store_state()
+    assert [row['content'] for row in server.store.personal_chats[2:]] == [*came, '第4条'] and server.store.letters == []
+    assert {row['delivery_status'] for row in server.store.personal_chats[2:]} == {'RECEIVED'}     # to be answered
+
+
+def test_a_letter_that_cannot_be_saved_does_not_take_unsaved_chats_and_replies_with_it(server, monkeypatch, tmp_path):
+    """The file was read again after the failed save: messages it did not hold yet were gone, and the chat service went
+    on adding to a list that no save looks at."""
+    monkeypatch.setattr(server, '_schedule_reply_job', lambda *args, **kwargs: None)
+    writing = {'letter_id': 'in-work', 'content': '', 'origin': 'proactive', 'letter_status': 'PROCESSING',
+               'created_at': NOW}                         # one she writes on her own
+    server.store.letters[:] = [writing]
+    server.store.personal_chats[:] = chats(2)
+    server._persist_store_state()
+    chat_service_rows, original = server.store.personal_chats, server._atomic_write_store_file
+    def full_disk(path, data):
+        raise server.StoreStateUnavailable(server.StoreStateUnavailable.code)
+    monkeypatch.setattr(server, '_atomic_write_store_file', full_disk)
+    chat_service_rows.append({'letter_id': 'unsaved', 'content': '磁盘满的时候发的'})
+    with pytest.raises(server.StoreStateUnavailable):
+        server._persist_store_state()
+    status, answer = send_letter(server, 'a letter on a full disk')
+    assert status == 503 and answer['data']['error_code'] == 'STORE_STATE_UNAVAILABLE'
+    chat_service_rows.append({'letter_id': 'after', 'content': '之后又发的'})
+    writing.update(letter_status='COMPLETED', reply_text='写好的信')     # it was being written all the while
+    monkeypatch.setattr(server, '_atomic_write_store_file', original)
+    upkeep(server)
+    saved = read(tmp_path / 'state.json')
+    assert [row['letter_id'] for row in saved['personal_chats']] == ['chat-0', 'chat-1', 'unsaved', 'after']
+    assert [(row['letter_id'], row.get('reply_text')) for row in saved['letters']] == [('in-work', '写好的信')]
+
+
+def test_closing_the_client_does_not_wait_for_a_save_that_is_failing(server, monkeypatch):
+    writing, go_on = threading.Event(), threading.Event()
+    def slow_full_disk(path, data):
+        writing.set()
+        go_on.wait(5)
+        raise server.StoreStateUnavailable(server.StoreStateUnavailable.code)
+    monkeypatch.setattr(server, '_atomic_write_store_file', slow_full_disk)
+    monkeypatch.setattr(server, '_store_state_error_code', server._SaveFailed('STORE_STATE_UNAVAILABLE'))
+    async def scenario():
+        loop = asyncio.create_task(server._store_upkeep_loop(.01))
+        await asyncio.to_thread(writing.wait, 5)
+        loop.cancel()
+        await asyncio.sleep(.05)
+        go_on.set()
+        done, _ = await asyncio.wait({loop}, timeout=3)
+        stopped = loop in done and loop.cancelled()
+        loop.cancel()
+        return stopped
+    assert asyncio.run(scenario())
+
+
+def test_an_unexpected_error_does_not_end_the_upkeep_loop(server, monkeypatch, capsys):
+    rounds = []
+    def renew(root):
+        rounds.append(root)
+        if len(rounds) == 1:
+            raise KeyError('a bug')
+    monkeypatch.setattr(server, '_renew_store_backup', renew)
+    upkeep(server)
+    assert len(rounds) > 1
+    logged = capsys.readouterr().out
+    assert 'store_upkeep_failed' in logged and 'STORE_UPKEEP_KEYERROR' in logged and 'a bug' not in logged
 
 
 def upkeep(server, seconds=.3):

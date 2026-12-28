@@ -170,7 +170,7 @@ def test_only_a_plan_on_the_relay_is_written_with_little_or_no_thinking():
     assert 'reasoning_effort' not in body('deepseek-flash', 'day-plan:2026-12-28', 'https://api.example.com/v1')
 
 
-def test_after_a_day_without_a_plan_the_next_day_is_tried_once(tmp_path):
+def test_after_a_day_without_a_plan_the_next_day_is_tried_twice(tmp_path):
     """A model that never manages a plan was asked three times a day, every day."""
     from datetime import timedelta
     from llm_gateway import ProviderProtocolError
@@ -185,6 +185,34 @@ def test_after_a_day_without_a_plan_the_next_day_is_tried_once(tmp_path):
             asyncio.run(day_plan.ensure(store, gateway, now=NOW + timedelta(days=day), persona=''))
         day_plan._FAILED_AT.clear()
         return len(gateway.calls)
-    assert [tries(day, CutOff()) for day in range(3)] == [day_plan.MAX_SPOILED, 1, 1]
+    assert [tries(day, CutOff()) for day in range(3)] == [day_plan.MAX_SPOILED, 2, 2]
     assert tries(3, Gateway()) == 1 and day_plan.load(store, NOW + timedelta(days=3)) is not None
     assert tries(4, CutOff()) == day_plan.MAX_SPOILED     # it can write one again
+
+
+@pytest.mark.parametrize('trouble', ['too long unless told to be short', 'one bad moment'])
+def test_a_lost_day_does_not_cost_the_days_after_it_their_plan(tmp_path, trouble):
+    """With one try a day the request for a shorter plan was never made: a model that writes too long lost every day."""
+    from datetime import timedelta
+    from llm_gateway import ProviderProtocolError, ProviderRetryableError
+    class Service(Gateway):
+        day, down = None, True
+        async def complete_structured_scoped(self, messages, **kwargs):
+            self.calls.append((messages, kwargs))
+            first, self.day = self.day != kwargs['request_id'], kwargs['request_id']
+            if self.down or trouble == 'one bad moment' and first:
+                error = ProviderRetryableError()
+                error.status = 502
+                raise error
+            if trouble != 'one bad moment' and day_plan.SHORTER not in messages[0]['content']:
+                raise ProviderProtocolError('structured_truncated')
+            return SimpleNamespace(text=json.dumps(self.value, ensure_ascii=False))
+    store, gateway, planned = DailyLifeStore(tmp_path / 'life.db'), Service(), []
+    for day in range(5):
+        gateway.down = day == 0                            # the first day is lost, whatever the reason
+        for _ in range(5):
+            day_plan._FAILED_AT.clear()
+            asyncio.run(day_plan.ensure(store, gateway, now=NOW + timedelta(days=day), persona=''))
+        planned.append(day_plan.load(store, NOW + timedelta(days=day)) is not None)
+    day_plan._FAILED_AT.clear()
+    assert planned == [False, True, True, True, True]

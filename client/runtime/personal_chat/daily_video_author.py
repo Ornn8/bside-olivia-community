@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 
-from llm_gateway import GatewayRequestScope
+from llm_gateway import GatewayRequestScope, gateway_timeout
 from .decision import INSTRUCTION
 from .daily_video import select_candidate
 
@@ -55,7 +55,8 @@ async def _author_once(server, candidate, *, purpose, query, note, conversation=
         raise ValueError('DAILY_VIDEO_AUTHOR_CONTEXT_TOO_LARGE')
     result = await asyncio.wait_for(structured(messages,
         request_id=purpose + ':' + hashlib.sha256(candidate['event_id'].encode()).hexdigest(),
-        scope=GatewayRequestScope.PERSONAL_CHAT_JSON, response_format={'type': 'json_object'}), timeout=240)
+        scope=GatewayRequestScope.PERSONAL_CHAT_JSON, response_format={'type': 'json_object'}),
+        timeout=gateway_timeout(gateway, 240))
     try:
         if not isinstance(result.text, str) or len(result.text) > 12000:
             raise ValueError()

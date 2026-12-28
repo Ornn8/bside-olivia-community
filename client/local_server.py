@@ -27,7 +27,7 @@ from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
-from typing import Callable, Mapping
+from typing import Callable, Mapping, Sequence
 
 from aiohttp import web
 
@@ -48,6 +48,7 @@ from llm_gateway import (
     UnconfiguredAdapter,
     api_key_configured,
     create_gateway,
+    gateway_timeout,
     request_timeout,
     load_gateway_config,
     supports_scoped_reasoning,
@@ -1500,14 +1501,38 @@ def _has_saved_video_order(letter) -> bool:
         return False
 
 
-def _load_store_state() -> None:
+def _keep_unreadable_store(state: Path) -> Path | None:
+    """Move a state.json that cannot be read aside before the backup's copy takes its place."""
+    kept = state.with_name(f"{state.name}.unreadable-{time.strftime('%Y%m%d-%H%M%S')}")
+    try:
+        if not state.exists():
+            return None
+        state.rename(kept)
+    except OSError:  # Still held by another program, or a second one within this second.
+        raise StoreStateUnavailable(StoreStateUnavailable.code) from None
+    _safe_log("store_primary_kept", status="kept")
+    return kept
+
+
+def _load_store_state(waits: Sequence[float] = ()) -> None:
+    """``waits``: the pauses before state.json is read again while another program, such as a virus scan, holds it."""
     global _store_state_error_code
     root = _state_root()
     if root is None:
         return
+    was_closed = _store_state_error_code is not None
     recovered_from_backup = False
     try:
-        loaded = _read_store_state(root / "state.json")
+        for wait in (*waits, None):
+            try:
+                loaded = _read_store_state(root / "state.json")
+                break
+            except FileNotFoundError:
+                raise
+            except OSError:
+                if wait is None:
+                    raise
+                time.sleep(wait)
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as primary_error:
         try:
             loaded = _read_store_state(root / "state.json.bak")
@@ -1526,6 +1551,12 @@ def _load_store_state() -> None:
     for name in ("letters", "legacy_letters", "midi_jobs", "personal_chats", "calls"):
         value = loaded.get(name)
         if isinstance(value, list) and all(isinstance(item, dict) for item in value):
+            if name == "personal_chats" and was_closed:
+                # The chat service holds this very list, and may have added messages while the file was closed to us.
+                known = {item.get("letter_id") for item in value}
+                store.personal_chats[:] = [*value, *(item for item in store.personal_chats
+                                                     if item.get("letter_id") not in known)]
+                continue
             setattr(store, name, value)
             if name == "letters":
                 for item in value:
@@ -1561,11 +1592,19 @@ def _load_store_state() -> None:
     store.letter_maintenance = loaded.get("letter_maintenance", {})
     store.letter_trash = loaded.get("letter_trash", {})
     if needs_persist or recovered_from_backup:
+        state, kept = root / "state.json", None
         try:
+            if recovered_from_backup:
+                kept = _keep_unreadable_store(state)
             _persist_store_state()
         except StoreStateUnavailable:
-            if recovered_from_backup:  # The damaged file is still there: closed until a request can replace it.
+            if recovered_from_backup:  # The unreadable file stays where it is: closed until it can be replaced.
                 _store_state_error_code = StoreStateUnavailable.code
+            if kept is not None and not state.exists():
+                try:
+                    kept.rename(state)
+                except OSError:  # The next start reads the backup; the kept file is still there under its new name.
+                    _safe_log("store_primary_not_put_back", error_code=StoreStateUnavailable.code)
             _safe_log("store_primary_repair_failed", error_code=StoreStateUnavailable.code)
 
 
@@ -1660,8 +1699,9 @@ def _renew_store_backup(root):
 
 
 async def _store_upkeep_loop(interval=60.0):
-    """Without a new message: repeat a save that failed, and renew a backup the last quick save left behind.
-    When neither is due nothing is read or written. A disk that keeps refusing is asked less and less often."""
+    """Without a new message: repeat a save that failed, read a file again that could not be read at the start, and
+    renew a backup the last quick save left behind. When none is due nothing is read or written. A disk that keeps
+    refusing is asked less and less often."""
     delay = interval
     while True:
         await asyncio.sleep(delay)
@@ -1671,9 +1711,13 @@ async def _store_upkeep_loop(interval=60.0):
         try:
             if isinstance(_store_state_error_code, _SaveFailed):
                 await _persist_store_state_async()
+            elif _store_state_error_code is not None:
+                _load_store_state()
+                _require_store_state_available()
             await asyncio.wrap_future(_store_writer.submit(_renew_store_backup, root))
             delay = interval
-        except (OSError, RuntimeError):  # StoreStateUnavailable is one; nothing may end this loop
+        except Exception as exc:  # noqa: BLE001 - whatever goes wrong, the next round must still come
+            _safe_log("store_upkeep_failed", error_code=_diagnostic_code("STORE_UPKEEP", exc))
             delay = min(delay * 2, 1800.0)
 
 
@@ -1748,8 +1792,12 @@ async def _persist_store_state_async() -> None:
     try:
         await asyncio.shield(save.done)
     except asyncio.CancelledError:
-        # A cancelled handler must not abandon a pending SENDING reservation.
-        await asyncio.shield(save.done)
+        # A cancelled handler must not abandon a pending SENDING reservation. A save that fails now must not
+        # take the place of the cancellation: the task would go on, and closing the client would wait for it.
+        try:
+            await asyncio.shield(save.done)
+        except Exception:  # noqa: BLE001 - the save reported it itself
+            pass
         raise
 
 
@@ -2247,7 +2295,7 @@ async def _migrate_official_history(
     )
 # A file-only Mem0 profile owns the same canonical state root on restart; load
 # only after the validated conversation adapter has selected that root.
-_load_store_state()
+_load_store_state(waits=(0.1, 0.2, 0.4, 0.8, 1.5))
 emotion_triage = LetterEmotionTriage(letters_adapter.gateway)
 media_semaphore = asyncio.Semaphore(1)
 # Remote video waits own a separate lane; GPU exclusivity stays on the server.
@@ -2617,7 +2665,11 @@ async def handler(request: web.Request):
                 ),
             )
         except StoreStateUnavailable:
-            _load_store_state()
+            # Only a file that could not be read is read again. After a save that failed, memory is ahead of the file
+            # (chat messages, finished replies) and running work holds its lists and rows: reading the file again
+            # would drop them. The route took back its own change; the upkeep loop saves the rest.
+            if _store_state_error_code is not None and not isinstance(_store_state_error_code, _SaveFailed):
+                _load_store_state()
             _safe_log(
                 "route_failure",
                 method=method,
@@ -3968,7 +4020,7 @@ async def _proactive_complete(intent: dict, *, planning: bool, turn: dict, mode:
     scope = GatewayRequestScope.PROACTIVE_PLANNING if planning else GatewayRequestScope.BACKGROUND_REASONING
     result = await asyncio.wait_for(gateway.complete_scoped(
         messages, request_id=request_id,
-        scope=scope), timeout=gateway.timeout_seconds_for_scope(scope, default=180))
+        scope=scope), timeout=gateway_timeout(gateway, gateway.timeout_seconds_for_scope(scope, default=180)))
     text = result.text.strip()
     if not text or len(text) > 10000 or '<think' in text.lower() or '</think' in text.lower():
         raise ValueError('PROACTIVE_RESPONSE_INVALID')

@@ -45,6 +45,11 @@ def request_timeout(base_url: str, seconds: float) -> float:
     return max(seconds, RELAY_TIMEOUT_SECONDS) if urlsplit(base_url).hostname == _RELAY_HOST else seconds
 
 
+def gateway_timeout(gateway: object, seconds: float) -> float:
+    """``request_timeout`` for the service this gateway calls."""
+    return request_timeout(getattr(getattr(gateway, "config", None), "base_url", None) or "", seconds)
+
+
 def provider_request_headers(base_url: str, *, session_id: str | None = None) -> dict[str, str]:
     """Identify Olivia honestly to the relay."""
     return {"User-Agent": PROVIDER_USER_AGENT, "X-Olivia-Chat-Price": "account-20261017", **ui_language.headers()}

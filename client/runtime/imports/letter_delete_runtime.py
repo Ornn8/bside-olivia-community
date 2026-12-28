@@ -274,12 +274,19 @@ def operate(server, action, body):
             if any(item.get('provider_root') != entry.get('provider_root') for item in (*group, *later)):
                 raise ValueError('LETTER_DELETE_MEMORY_UNAVAILABLE')
             undo = sorted((*group, *later), key=lambda item: item['deleted_at'], reverse=True)
+            before = [dict(item) for item in undo]
             again = sorted(({'letter_id': item['letter_id'], 'part': item['part'], 'deleted_at': item['deleted_at'],
                              'with_diary': item.get('with_diary', False)} for item in later), key=lambda item: item['deleted_at'])
             for item in undo:
                 item['status'] = 'restoring'
                 item['restoring_at'] = time.time()
-            server._persist_store_state()
+            try:
+                server._persist_store_state()
+            except Exception:  # Nothing has been restored yet: it can be asked for again.
+                for item, old in zip(undo, before):
+                    item.clear()
+                    item.update(old)
+                raise
             for item in undo:
                 _apply(server, adapter, item, restore=True)
             purge(server)

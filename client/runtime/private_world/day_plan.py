@@ -100,7 +100,8 @@ def _spoil(store, day, too_long):
 
 
 def _wasted(store, when):
-    """That day had unusable answers and never got a plan. After it, one more is enough to give a day up."""
+    """That day had unusable answers and never got a plan. The day after it gets two tries: the second one can still
+    ask for a shorter plan, or make up for one bad moment of the service."""
     spoiled, _ = _spoiled(store, _date(when))
     return bool(spoiled) and load(store, when) is None
 
@@ -183,7 +184,7 @@ async def ensure(store, gateway, *, now, persona, weather=None, schedule=None, t
     if day in _FAILED_AT and time.monotonic() - _FAILED_AT[day] < RETRY_AFTER:
         return None
     spoiled, too_long = _spoiled(store, day[1])
-    if spoiled >= MAX_SPOILED or spoiled and _wasted(store, now - timedelta(days=1)):
+    if spoiled >= MAX_SPOILED or spoiled >= 2 and _wasted(store, now - timedelta(days=1)):
         return None
     local = now.astimezone(SHANGHAI)
     packet = {'date': local.date().isoformat(), 'weekday': '一二三四五六日'[local.weekday()],
