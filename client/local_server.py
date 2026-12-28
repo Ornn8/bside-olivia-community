@@ -1305,7 +1305,7 @@ _CURRENT_STORE_CAPABILITIES = frozenset(
 
 class _SaveFailed(str):
     """The store's error code after a save that failed, such as on a full disk: the next save tries again.
-    A plain code means the saved file could not be read, and that file is never written over."""
+    A plain code means the saved file is damaged: while no good copy was read it is never written over."""
 
 
 def _require_store_state_available() -> None:
@@ -1564,6 +1564,8 @@ def _load_store_state() -> None:
         try:
             _persist_store_state()
         except StoreStateUnavailable:
+            if recovered_from_backup:  # The damaged file is still there: closed until a request can replace it.
+                _store_state_error_code = StoreStateUnavailable.code
             _safe_log("store_primary_repair_failed", error_code=StoreStateUnavailable.code)
 
 
