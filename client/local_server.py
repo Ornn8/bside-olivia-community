@@ -48,6 +48,7 @@ from llm_gateway import (
     UnconfiguredAdapter,
     api_key_configured,
     create_gateway,
+    request_timeout,
     load_gateway_config,
     supports_scoped_reasoning,
 )
@@ -634,7 +635,7 @@ def apply_runtime_llm_config(
         api_key_env=key_env,
         api_style="chat_completions",
         stream=True,
-        timeout_seconds=180.0,
+        timeout_seconds=request_timeout(managed.base_url, 180.0),
         max_retries=managed.max_retries,
         requires_api_key=managed.requires_api_key,
     )
@@ -1302,8 +1303,13 @@ _CURRENT_STORE_CAPABILITIES = frozenset(
 )
 
 
+class _SaveFailed(str):
+    """The store's error code after a save that failed, such as on a full disk: the next save tries again.
+    A plain code means the saved file could not be read, and that file is never written over."""
+
+
 def _require_store_state_available() -> None:
-    if _store_state_error_code is not None:
+    if _store_state_error_code is not None and not isinstance(_store_state_error_code, _SaveFailed):
         raise StoreStateUnavailable(_store_state_error_code)
 
 
@@ -1597,18 +1603,18 @@ def _submit_store_state(full=True):
         try:
             snapshot = _store_texts.snapshot(payload, full=full)
         except UnicodeError:  # text that no file can hold
-            _store_state_error_code = StoreStateUnavailable.code
+            _store_state_error_code = _SaveFailed(StoreStateUnavailable.code)
             raise StoreStateUnavailable(StoreStateUnavailable.code) from None
         _store_last_write = _store_writer.submit(_write_store_snapshot, root, snapshot)
         return _store_last_write
 
 
 def _write_store_snapshot(root, snapshot):
-    global _store_state_error_code, _store_backup_at
+    global _store_state_error_code
     try:
         root.mkdir(parents=True, exist_ok=True)
     except OSError:
-        _store_state_error_code = StoreStateUnavailable.code
+        _store_state_error_code = _SaveFailed(StoreStateUnavailable.code)
         raise StoreStateUnavailable(StoreStateUnavailable.code) from None
     state, backup = root / "state.json", root / "state.json.bak"
     serialized = None
@@ -1617,23 +1623,56 @@ def _write_store_snapshot(root, snapshot):
         try:
             _atomic_write_store_file(state, serialized)
         except StoreStateUnavailable:
-            _store_state_error_code = StoreStateUnavailable.code
+            _store_state_error_code = _SaveFailed(StoreStateUnavailable.code)
             raise
         store_rows.publish(state, snapshot)
     _store_state_error_code = None
     _follow_saved_rows(root, snapshot)
     if snapshot.same(store_rows.saved(backup)):
         return
-    # A quick save of a big store leaves a recent backup as it is; every full save renews it.
-    now = time.monotonic()
+    # A quick save of a big store leaves a recent backup as it is; every full save and the upkeep loop renew it.
     serialized = snapshot.data() if serialized is None else serialized
-    if snapshot.full or len(serialized) < _STORE_BACKUP_BIG or now - _store_backup_at >= _STORE_BACKUP_SECONDS:
+    if snapshot.full or len(serialized) < _STORE_BACKUP_BIG or _store_backup_due():
         try:
-            _atomic_write_store_file(backup, serialized)
-            store_rows.publish(backup, snapshot)
-            _store_backup_at = now
+            _write_store_backup(backup, snapshot, serialized)
         except StoreStateUnavailable:
             _safe_log("store_backup_failed", error_code=StoreStateUnavailable.code)
+
+
+def _store_backup_due():
+    return time.monotonic() - _store_backup_at >= _STORE_BACKUP_SECONDS
+
+
+def _write_store_backup(backup, snapshot, serialized):
+    global _store_backup_at
+    _atomic_write_store_file(backup, serialized)
+    store_rows.publish(backup, snapshot)
+    _store_backup_at = time.monotonic()
+
+
+def _renew_store_backup(root):
+    """Bring the backup up to the last save. Runs in the writer thread, between two saves."""
+    snapshot, backup = store_rows.saved(root / "state.json"), root / "state.json.bak"
+    if snapshot is not None and _store_backup_due() and not snapshot.same(store_rows.saved(backup)):
+        _write_store_backup(backup, snapshot, snapshot.data())
+
+
+async def _store_upkeep_loop(interval=60.0):
+    """Without a new message: repeat a save that failed, and renew a backup the last quick save left behind.
+    When neither is due nothing is read or written. A disk that keeps refusing is asked less and less often."""
+    delay = interval
+    while True:
+        await asyncio.sleep(delay)
+        root = _state_root()
+        if root is None:
+            continue
+        try:
+            if isinstance(_store_state_error_code, _SaveFailed):
+                await _persist_store_state_async()
+            await asyncio.wrap_future(_store_writer.submit(_renew_store_backup, root))
+            delay = interval
+        except (OSError, RuntimeError):  # StoreStateUnavailable is one; nothing may end this loop
+            delay = min(delay * 2, 1800.0)
 
 
 def _follow_saved_rows(root, snapshot):
@@ -6002,15 +6041,19 @@ async def route(
         from original_client_letter_contract import _published
         reply_published = _published(l, now=None)
         if scope == "current" and not l.get("read_only") and reply_published:
-            proactive_unread = l.get('origin') == 'proactive' and not l.get('is_read', 0)
-            l["is_read"] = 1
             # A repaired date is a display projection, not the mutable store row.
             original = next((row for row in store.letters if row.get('letter_id') == lid), None)
+            unread = not (l if original is None else original).get('is_read', 0)
+            l["is_read"] = 1
             if original is not None:
                 original['is_read'] = 1
-            if proactive_unread:
-                _persist_store_state()
-                _refresh_proactive_context()
+            if unread:  # Nothing else may be saved before the app is closed, and the letter would be new again.
+                try:
+                    await _persist_store_state_async()
+                except StoreStateUnavailable:  # The letter opens all the same; the upkeep loop saves the mark.
+                    _safe_log('letter_read_mark_not_saved', error_code=StoreStateUnavailable.code)
+                if l.get('origin') == 'proactive':
+                    _refresh_proactive_context()
         reply_text = l.get("reply_text", "") if reply_published else ""
         from runtime.reply.letter_presentation import envelope_parts as _saved_letter_parts
         reply_text = (_saved_letter_parts(reply_text) or (reply_text,))[0]  # a saved JSON-wrapped letter shows its text
@@ -7135,6 +7178,9 @@ async def _start_reply_tasks(_app: web.Application) -> None:
     trash_task = asyncio.create_task(_letter_trash_loop())
     media_tasks.add(trash_task)
     trash_task.add_done_callback(media_tasks.discard)
+    upkeep_task = asyncio.create_task(_store_upkeep_loop())
+    media_tasks.add(upkeep_task)
+    upkeep_task.add_done_callback(media_tasks.discard)
     global _proactive_task, _visit_task, _contact_task
     if _refresh_contact_relationship_projection():
         try:
@@ -7304,7 +7350,8 @@ async def _stop_reply_tasks(_app: web.Application) -> None:
     media_tasks.clear()
     reply_jobs.clear()
     media_jobs.clear()
-    if _store_texts.unchecked:  # the last quick save took old rows on trust: write every row out once
+    # The last quick save took old rows on trust, or the last save failed: write every row out once.
+    if _store_texts.unchecked or isinstance(_store_state_error_code, _SaveFailed):
         try:
             _persist_store_state()
         except StoreStateUnavailable:

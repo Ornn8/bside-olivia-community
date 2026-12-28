@@ -4,13 +4,18 @@ from typing import Mapping
 from runtime.reply.model_capabilities import model_capabilities
 
 
+# Gemini cannot stop thinking altogether; 'low' keeps it short.
+_PLAIN_EFFORT = {'deepseek-flash': 'none', 'gemini-4-argon': 'low', 'gemini-3.8-flash': 'low'}
+
+
 def plain_request_parameters(base_url: str, model: str, request_id: str | None) -> dict[str, object]:
-    """A day plan is a long list, not a problem to think over. On DeepSeek the thinking came out of the same
-    8,192 tokens: 131 of 163 plans (12-14..12-28) were cut off, thrown away and written again an hour later."""
+    """A day plan is a long list, not a problem to think over. The thinking came out of the same 8,192 tokens:
+    131 of 163 DeepSeek plans (12-14..12-28) were cut off, thrown away and written again an hour later, and of a
+    Gemini plan little more than a first line was left."""
     from original_client_relay_api import RELAY_BASE
-    if (isinstance(base_url, str) and base_url.rstrip('/') == RELAY_BASE.rstrip('/') and model == 'deepseek-flash'
-            and str(request_id or '').startswith('day-plan:')):
-        return {'reasoning_effort': 'none'}
+    if (isinstance(base_url, str) and base_url.rstrip('/') == RELAY_BASE.rstrip('/')
+            and str(request_id or '').startswith('day-plan:') and model in _PLAIN_EFFORT):
+        return {'reasoning_effort': _PLAIN_EFFORT[model]}
     return {}
 
 

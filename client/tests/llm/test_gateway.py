@@ -987,3 +987,17 @@ def test_relay_request_ids_carry_a_purpose_for_the_statement() -> None:
     assert _wire_request_id(random, _scope_label(GatewayRequestScope.BACKGROUND_REASONING)) == 'background-reasoning-' + random
     assert _wire_request_id('deadbeef', None) == 'llm-deadbeef'  # hex-only words are not purposes
     assert _scope_label(GatewayRequestScope.PERSONAL_CHAT_JSON) == 'personal-chat-json'
+
+
+def test_the_client_waits_as_long_as_the_relay_may_take_to_answer() -> None:
+    """12-28: gemini-4-argon needed 229 s in the middle, and the client left after the 180 s its setup had written down."""
+    from llm_gateway import load_gateway_config
+    from runtime.official_endpoints import API_BASE
+
+    def seconds(base, saved='180'):
+        return load_gateway_config('no-such-file.json', environ={'OLIVIA_LLM_PROVIDER': 'openai_compatible',
+            'OLIVIA_LLM_BASE_URL': base, 'OLIVIA_LLM_TIMEOUT_SECONDS': saved}).timeout_seconds
+
+    assert 240 < seconds(API_BASE) < 300                # the relay gives the model 240 s, its front door 300 s
+    assert seconds(API_BASE, '400') == 400
+    assert seconds('https://gateway.example/v1') == 180  # somebody's own service: as it was set

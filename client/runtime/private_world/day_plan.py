@@ -17,7 +17,8 @@ from jsonschema import Draft202012Validator, ValidationError
 SHANGHAI = timezone(timedelta(hours=8))
 RETRY_AFTER = 3600
 _FAILED_AT = {}  # (store, day) -> monotonic failure time; no paid retry loop across users.
-# After this many answers in one day that cannot be used, the catalog serves the rest of it.
+# After this many answers in one day that cannot be used, the catalog serves the rest of it. The day after such
+# a day gets one try: a model that cannot write a plan is not asked three times every day.
 MAX_SPOILED = 3
 SHORTER = '\n上一份写得太长，被截断后作废了。这次写短：每种kind只给1项，每项只给2条经过，每餐只给2种，每句尽量短。'
 PLAN_KINDS = ('practice', 'reading', 'creative', 'housework', 'walk', 'errand', 'shopping')
@@ -98,6 +99,12 @@ def _spoil(store, day, too_long):
         db.execute('INSERT OR REPLACE INTO life_day_plan_spoiled VALUES (?,?,?)', (day, count + 1, int(too_long)))
 
 
+def _wasted(store, when):
+    """That day had unusable answers and never got a plan. After it, one more is enough to give a day up."""
+    spoiled, _ = _spoiled(store, _date(when))
+    return bool(spoiled) and load(store, when) is None
+
+
 def load(store, now):
     with store._db() as db:
         initialize(db)
@@ -176,7 +183,7 @@ async def ensure(store, gateway, *, now, persona, weather=None, schedule=None, t
     if day in _FAILED_AT and time.monotonic() - _FAILED_AT[day] < RETRY_AFTER:
         return None
     spoiled, too_long = _spoiled(store, day[1])
-    if spoiled >= MAX_SPOILED:
+    if spoiled >= MAX_SPOILED or spoiled and _wasted(store, now - timedelta(days=1)):
         return None
     local = now.astimezone(SHANGHAI)
     packet = {'date': local.date().isoformat(), 'weekday': '一二三四五六日'[local.weekday()],

@@ -265,10 +265,195 @@ def test_a_save_that_failed_is_written_by_the_next_one_without_a_new_change(serv
     server.store.settings['kept'] = 1
     with pytest.raises(server.StoreStateUnavailable):
         server._persist_store_state()
+    with pytest.raises(server.StoreStateUnavailable):   # the disk is still full: every save says so
+        asyncio.run(server._persist_store_state_async())
+    server._require_store_state_available()             # and none of them locks the store until a restart
     monkeypatch.setattr(server, '_atomic_write_store_file', original)
-    monkeypatch.setattr(server, '_store_state_error_code', None)
     server._persist_store_state()
-    assert read(tmp_path / 'state.json')['settings'] == {'kept': 1}
+    assert read(tmp_path / 'state.json')['settings'] == {'kept': 1} and server._store_state_error_code is None
+
+
+def test_a_file_that_could_not_be_read_is_never_written_over(server, tmp_path):
+    for name in ('state.json', 'state.json.bak'):
+        (tmp_path / name).write_text('{"letters": [', encoding='utf-8')
+    server._load_store_state()
+    with pytest.raises(server.StoreStateUnavailable):
+        server._persist_store_state()
+    with pytest.raises(server.StoreStateUnavailable):
+        asyncio.run(server._persist_store_state_async())
+    assert (tmp_path / 'state.json').read_text(encoding='utf-8') == '{"letters": ['
+
+
+def upkeep(server, seconds=.3):
+    async def scenario():
+        loop = asyncio.create_task(server._store_upkeep_loop(.02))
+        await asyncio.sleep(seconds)
+        loop.cancel()
+        await asyncio.gather(loop, return_exceptions=True)
+    asyncio.run(scenario())
+
+
+def test_a_failed_save_is_repeated_when_the_disk_has_room_and_nobody_writes(server, monkeypatch, tmp_path):
+    server.store.personal_chats[:] = chats(3)
+    server._persist_store_state()
+    original, tries = server._atomic_write_store_file, []
+    def full_disk(path, data):
+        tries.append(path.name)
+        if len(tries) < 3:
+            raise server.StoreStateUnavailable(server.StoreStateUnavailable.code)
+        original(path, data)
+    monkeypatch.setattr(server, '_atomic_write_store_file', full_disk)
+    server.store.settings['kept'] = 1
+    with pytest.raises(server.StoreStateUnavailable):
+        server._persist_store_state()
+    upkeep(server)
+    assert tries == ['state.json'] * 3 + ['state.json.bak'] and server._store_state_error_code is None
+    assert read(tmp_path / 'state.json')['settings'] == read(tmp_path / 'state.json.bak')['settings'] == {'kept': 1}
+
+
+def test_the_backup_catches_up_without_another_save_and_then_nothing_is_written(server, monkeypatch, tmp_path):
+    monkeypatch.setattr(server, '_STORE_BACKUP_BIG', 1000)
+    server.store.personal_chats[:] = chats(400)
+    server._persist_store_state()
+    server.store.settings['tick'] = 1
+    asyncio.run(server._persist_store_state_async())
+    writes = count_writes(server, monkeypatch)
+    upkeep(server, .1)
+    assert writes == []                                # the last backup is not a minute old yet
+    monkeypatch.setattr(server, '_store_backup_at', time.monotonic() - 61)
+    upkeep(server)
+    assert writes == ['state.json.bak'] and read(tmp_path / 'state.json.bak')['settings'] == {'tick': 1}
+
+
+def test_a_backup_that_failed_is_written_by_the_next_save_even_without_a_change(server, monkeypatch, tmp_path):
+    server.store.personal_chats[:] = chats(3)
+    original = server._atomic_write_store_file
+    def no_backup(path, data):
+        if path.name.endswith('.bak'):
+            raise server.StoreStateUnavailable(server.StoreStateUnavailable.code)
+        original(path, data)
+    monkeypatch.setattr(server, '_atomic_write_store_file', no_backup)
+    server._persist_store_state()                       # the store itself is saved: no error for the caller
+    assert not (tmp_path / 'state.json.bak').exists() and server._store_state_error_code is None
+    monkeypatch.setattr(server, '_atomic_write_store_file', original)
+    writes = count_writes(server, monkeypatch)
+    server._persist_store_state()
+    assert writes == ['state.json.bak'] and read(tmp_path / 'state.json.bak') == read(tmp_path / 'state.json')
+
+
+@pytest.mark.parametrize('origin', ['user', 'proactive'])
+def test_a_letter_read_after_its_video_came_stays_read_after_a_restart(server, monkeypatch, tmp_path, origin):
+    """The finished video marks its letter as new again; reading it was only kept in memory."""
+    monkeypatch.setattr(server, '_refresh_proactive_context', lambda: None)
+    server.store.letters.append(dict(letter_id='video', content='你好', reply_text='看看这个', letter_status='COMPLETED',
+        audit_status=2, origin=origin, created_at=int(NOW) - 60, video_completed_at=NOW, is_read=0,
+        reply_mode='text_letter', media_status='NOT_REQUESTED'))
+    server._persist_store_state()
+    async def opened():
+        return await server.route('GET', '/toy/letter/detail', {}, {'letter_id': 'video'})
+    assert asyncio.run(opened())['code'] == 0
+    assert read(tmp_path / 'state.json')['letters'][0]['is_read'] == 1
+    writes = count_writes(server, monkeypatch)
+    asyncio.run(opened())
+    assert writes == []
+    server.store.letters[0]['is_read'] = 0              # a full disk does not keep the letter closed
+    def full_disk(path, data): raise server.StoreStateUnavailable(server.StoreStateUnavailable.code)
+    monkeypatch.setattr(server, '_atomic_write_store_file', full_disk)
+    server.store.settings['changed'] = 1
+    assert asyncio.run(opened())['code'] == 0
+
+
+def test_why_a_picture_from_qq_was_not_seen_is_in_the_file(server, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from runtime import image_understanding
+    async def slow(url, target): raise TimeoutError()
+    monkeypatch.setattr(image_understanding, '_download_qq_image', slow)
+    monkeypatch.setattr(image_understanding, '_DOWNLOAD_PAUSE', 0)
+    server.store.personal_chats[:] = chats(1)
+    server._persist_store_state()
+    event = SimpleNamespace(images=[('a', 'https://multimedia.nt.qq.com.cn/x')])
+    asyncio.run(image_understanding.understand_incoming(server, event, server.store.personal_chats[0]))
+    saved = read(tmp_path / 'state.json')['personal_chats'][0]
+    assert saved['incoming_image_status'] == 'PARTIAL' and saved['incoming_image_reasons'] == ['QQ_IMAGE_TimeoutError']
+
+
+PIANO = dict(title='夜曲', composer=None, key=None, tempo_bpm=72, seconds=30, section='开头')
+SEEN = {'source': 'generated', 'summary': '一只猫', 'sha256': 'a' * 64,
+        'observed_at': '2026-12-01T00:00:00+00:00', 'evidence_kind': 'visual_observation'}
+
+
+@pytest.mark.parametrize('count', [12, 3000])
+def test_an_idle_minute_costs_no_disk_writes_whatever_the_history_holds(server, monkeypatch, tmp_path, count):
+    """An old store, small and big, with recordings, pictures and stickers: once each row has settled, the recovery
+    pass and the upkeep loop neither write the files nor turn the history into text."""
+    from types import SimpleNamespace
+    from runtime.personal_chat import backend
+    from runtime.private_world.daily_life import DailyLifeStore
+    done = dict(letter_status='COMPLETED', reply_text='好' * 200, private_world_status='COMMITTED',
+                daily_life_status='COMMITTED', legacy_memory_delivered=True, candidate_delivery_status='CREATED')
+    rows = server.store.personal_chats
+    rows[:] = chats(count, **done)
+    photo = dict(image_delivery_status='DELIVERED', image_status='COMPLETED', prepared_image=str(tmp_path / 'p.png'),
+                 image_world_status='PENDING')
+    for row in rows[:3]:
+        row.update(piano_delivery_status='DELIVERED', piano_status='COMPLETED', piano_meta=dict(PIANO),
+                   piano_input={'source': 'midi'}, piano_notice_status='DELIVERED')
+    rows[3].update(photo, image_description=dict(SEEN))                       # recognised, and kept in her world
+    rows[4].update(photo, image_description_attempts=3, image_description_retry_status='TERMINAL_REJECTION')
+    rows[5].update(incoming_image_status='COMPLETED', incoming_image_observations=[
+        dict(SEEN, source='user', input_id='b' * 64)])                        # sent by the user
+    rows[6].update(incoming_image_status='PARTIAL', incoming_image_reasons=['QQ_IMAGE_TimeoutError'])
+    rows[7].update(sticker_id='wave', sticker_status='DELIVERED')
+    server.store.letters[:] = [dict(letter_id=f'letter-{i}', letter_status='COMPLETED', reply_text='信', is_read=1,
+                                    created_at=NOW - 9e5) for i in range(count // 10)]
+    monkeypatch.setattr(server, 'daily_life_runtime', SimpleNamespace(store=DailyLifeStore(tmp_path / 'life.sqlite3')))
+    monkeypatch.setattr(server, '_STORE_BACKUP_SECONDS', 0)
+    written, small, captured = [], [], []
+    original, capture = server._atomic_write_store_file, server._submit_store_state
+    def write(path, data):
+        (written if path.name.startswith('state.json') else small).append(len(data))
+        original(path, data)
+    monkeypatch.setattr(server, '_atomic_write_store_file', write)
+    monkeypatch.setattr(server, '_submit_store_state', lambda full=True: (captured.append(1), capture(full))[1])
+    passes = []
+    async def scenario():
+        async def commit_all():
+            for row in list(rows):
+                await backend.recoverable_commit(server, row)
+            passes.append((len(written), len(captured)))
+        runtime = dict(stop=asyncio.Event(), service=SimpleNamespace(recover=commit_all), status={}, errors={})
+        tasks = [asyncio.create_task(backend._recover_chat_loop(server, runtime, interval_seconds=.01)),
+                 asyncio.create_task(server._store_upkeep_loop(.01))]
+        while len(passes) < 8:                                                # four minutes of recovery passes
+            await asyncio.sleep(.02)
+        runtime['stop'].set()
+        await tasks[0]
+        tasks[1].cancel()
+        await asyncio.gather(tasks[1], return_exceptions=True)
+        assert runtime['errors'] == {}
+    asyncio.run(scenario())
+    assert written and passes[-1] == passes[3], passes                       # it settled, and then nothing at all
+    assert read(tmp_path / 'state.json')['personal_chats'] == rows
+    assert read(tmp_path / 'state.json.bak') == read(tmp_path / 'state.json')
+    assert all(row['piano_completed_at'] for row in rows[:3])
+    assert sum(small) < 2000 * len(small)                                    # the status file of a pass, a few hundred bytes
+
+
+def test_a_full_disk_does_not_end_the_recovery_loop(server, monkeypatch):
+    from types import SimpleNamespace
+    from runtime.personal_chat import backend
+    def full_disk(path, data): raise server.StoreStateUnavailable(server.StoreStateUnavailable.code)
+    monkeypatch.setattr(server, '_atomic_write_store_file', full_disk)
+    passes = []
+    async def scenario():
+        async def recover(): passes.append(1)
+        runtime = dict(stop=asyncio.Event(), service=SimpleNamespace(recover=recover), status={}, errors={})
+        loop = asyncio.create_task(backend._recover_chat_loop(server, runtime, interval_seconds=.01))
+        await asyncio.sleep(.2)
+        runtime['stop'].set()
+        await loop
+    asyncio.run(scenario())
+    assert len(passes) > 2
 
 
 def test_rows_given_up_on_are_not_saved_again_by_every_recovery_pass(server, monkeypatch, tmp_path):

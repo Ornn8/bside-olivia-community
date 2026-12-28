@@ -155,7 +155,7 @@ def test_a_model_that_never_answers_is_not_asked_every_hour(tmp_path):
     assert day_plan.SHORTER not in gateway.calls[-1][0][0]['content']
 
 
-def test_only_a_deepseek_plan_on_the_relay_is_written_without_thinking():
+def test_only_a_plan_on_the_relay_is_written_with_little_or_no_thinking():
     from llm_gateway import GatewayConfig, GatewayRequestScope, OpenAICompatibleAdapter
     from original_client_relay_api import RELAY_BASE
     def body(model, request_id, base=RELAY_BASE):
@@ -163,6 +163,28 @@ def test_only_a_deepseek_plan_on_the_relay_is_written_without_thinking():
         return gateway._body(({'role': 'user', 'content': 'x'},), stream=False,
                              scope=GatewayRequestScope.BACKGROUND_REASONING, request_id=request_id)
     assert body('deepseek-flash', 'day-plan:2026-12-28')['reasoning_effort'] == 'none'
+    assert body('gemini-4-argon', 'day-plan:2026-12-28')['reasoning_effort'] == 'low'
+    assert 'reasoning_effort' not in body('gemini-4-argon', 'personal-chat:1')
     assert 'reasoning_effort' not in body('deepseek-flash', 'diary:2026-12-28')
     assert 'reasoning_effort' not in body('claude-haiku-5-5', 'day-plan:2026-12-28')
     assert 'reasoning_effort' not in body('deepseek-flash', 'day-plan:2026-12-28', 'https://api.example.com/v1')
+
+
+def test_after_a_day_without_a_plan_the_next_day_is_tried_once(tmp_path):
+    """A model that never manages a plan was asked three times a day, every day."""
+    from datetime import timedelta
+    from llm_gateway import ProviderProtocolError
+    class CutOff(Gateway):
+        async def complete_structured_scoped(self, messages, **kwargs):
+            self.calls.append((messages, kwargs))
+            raise ProviderProtocolError('structured_truncated')
+    store = DailyLifeStore(tmp_path / 'life.db')
+    def tries(day, gateway):
+        for _ in range(5):
+            day_plan._FAILED_AT.clear()
+            asyncio.run(day_plan.ensure(store, gateway, now=NOW + timedelta(days=day), persona=''))
+        day_plan._FAILED_AT.clear()
+        return len(gateway.calls)
+    assert [tries(day, CutOff()) for day in range(3)] == [day_plan.MAX_SPOILED, 1, 1]
+    assert tries(3, Gateway()) == 1 and day_plan.load(store, NOW + timedelta(days=3)) is not None
+    assert tries(4, CutOff()) == day_plan.MAX_SPOILED     # it can write one again

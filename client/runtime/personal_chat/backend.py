@@ -359,7 +359,7 @@ def _publish_status(server, runtime):
     if callable(writer):
         try:
             writer(server._state_root() / "personal-chat-status.json", json.dumps(value, sort_keys=True))
-        except OSError:
+        except (OSError, RuntimeError):  # the writer reports a full disk as StoreStateUnavailable
             # This diagnostic projection is not the durable conversation store.
             # A failed status write must not stop listeners or recovery work.
             server._safe_log('personal_chat_status_write_failed',
