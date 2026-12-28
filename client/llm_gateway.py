@@ -27,7 +27,7 @@ from runtime.contact_context import current as current_contact, headers as conta
 from runtime.tls import client_tls_context
 from runtime import relay_session
 from runtime.reply.model_capabilities import model_capabilities
-from runtime.reply.model_request_policy import reasoning_request_parameters
+from runtime.reply.model_request_policy import plain_request_parameters, reasoning_request_parameters
 from runtime.official_endpoints import API_ORIGIN, canonical_api_base
 from runtime import output_language, ui_language
 
@@ -961,6 +961,7 @@ class OpenAICompatibleAdapter(Gateway):
             ))
         elif scope in {GatewayRequestScope.SONG_CONTENT, GatewayRequestScope.PROACTIVE_PLANNING}:
             body.update(capabilities.reasoning_parameters(False))
+        body.update(plain_request_parameters(self.config.base_url, self.config.model, request_id))
         from runtime.reply.web_search import apply_search
         body = apply_search(body, self.config.base_url, scope.value if scope is not None else None)
         return body

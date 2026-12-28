@@ -107,3 +107,62 @@ def test_episode_uses_todays_authored_outcomes():
         {'day_plan': plan, 'selected_activity': {'kind': 'reading', 'focus': '和声学作业第三题'}}))
     assert episode['result']['detail'] == '和声学作业第三题做完了'
     assert set(seen['state']['paths']) == {'plan_0', 'plan_1', 'pause'}
+
+
+def test_unusable_answers_stop_after_three_in_a_day_and_a_cut_off_one_asks_for_less(tmp_path, monkeypatch):
+    """12-14..12-28: DeepSeek plans cut off at 8,192 tokens were written again every hour."""
+    from llm_gateway import ProviderProtocolError
+    class CutOff(Gateway):
+        async def complete_structured_scoped(self, messages, **kwargs):
+            self.calls.append((messages, kwargs))
+            raise ProviderProtocolError('structured_truncated')
+    store, gateway = DailyLifeStore(tmp_path / 'life.db'), CutOff()
+    for _ in range(6):
+        day_plan._FAILED_AT.clear()      # an hour passed, or the app was started again
+        assert asyncio.run(day_plan.ensure(store, gateway, now=NOW, persona='')) is None
+    assert len(gateway.calls) == day_plan.MAX_SPOILED
+    assert day_plan.SHORTER not in gateway.calls[0][0][0]['content']
+    assert all(call[0][0]['content'].endswith(day_plan.SHORTER) for call in gateway.calls[1:])
+    day_plan._FAILED_AT.clear()
+    tomorrow = Gateway()
+    assert asyncio.run(day_plan.ensure(store, tomorrow, now=datetime(2026, 10, 1, 1, tzinfo=timezone.utc), persona='')) is not None
+    assert day_plan.SHORTER not in tomorrow.calls[0][0][0]['content']
+
+
+def test_a_connection_that_failed_does_not_use_up_the_day(tmp_path):
+    store, offline = DailyLifeStore(tmp_path / 'life.db'), Gateway(fail=True)
+    for _ in range(5):
+        day_plan._FAILED_AT.clear()
+        assert asyncio.run(day_plan.ensure(store, offline, now=NOW, persona='')) is None
+    day_plan._FAILED_AT.clear()
+    assert len(offline.calls) == 5
+    assert asyncio.run(day_plan.ensure(store, Gateway(), now=NOW, persona='')) is not None
+
+
+def test_a_model_that_never_answers_is_not_asked_every_hour(tmp_path):
+    """12-26..12-28: two accounts asked for 14, 26 and 24 plans a day that Fable or Gemini never answered, one an hour."""
+    from llm_gateway import ProviderRetryableError
+    class Silent(Gateway):
+        async def complete_structured_scoped(self, messages, **kwargs):
+            self.calls.append((messages, kwargs))
+            raise ProviderRetryableError(504)
+    store, gateway = DailyLifeStore(tmp_path / 'life.db'), Silent()
+    for _ in range(6):
+        day_plan._FAILED_AT.clear()
+        assert asyncio.run(day_plan.ensure(store, gateway, now=NOW, persona='')) is None
+    day_plan._FAILED_AT.clear()
+    assert len(gateway.calls) == day_plan.MAX_SPOILED
+    assert day_plan.SHORTER not in gateway.calls[-1][0][0]['content']
+
+
+def test_only_a_deepseek_plan_on_the_relay_is_written_without_thinking():
+    from llm_gateway import GatewayConfig, GatewayRequestScope, OpenAICompatibleAdapter
+    from original_client_relay_api import RELAY_BASE
+    def body(model, request_id, base=RELAY_BASE):
+        gateway = OpenAICompatibleAdapter(GatewayConfig(base_url=base, model=model))
+        return gateway._body(({'role': 'user', 'content': 'x'},), stream=False,
+                             scope=GatewayRequestScope.BACKGROUND_REASONING, request_id=request_id)
+    assert body('deepseek-flash', 'day-plan:2026-12-28')['reasoning_effort'] == 'none'
+    assert 'reasoning_effort' not in body('deepseek-flash', 'diary:2026-12-28')
+    assert 'reasoning_effort' not in body('claude-haiku-5-5', 'day-plan:2026-12-28')
+    assert 'reasoning_effort' not in body('deepseek-flash', 'day-plan:2026-12-28', 'https://api.example.com/v1')

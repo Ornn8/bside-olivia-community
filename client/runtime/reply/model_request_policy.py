@@ -4,6 +4,16 @@ from typing import Mapping
 from runtime.reply.model_capabilities import model_capabilities
 
 
+def plain_request_parameters(base_url: str, model: str, request_id: str | None) -> dict[str, object]:
+    """A day plan is a long list, not a problem to think over. On DeepSeek the thinking came out of the same
+    8,192 tokens: 131 of 163 plans (12-14..12-28) were cut off, thrown away and written again an hour later."""
+    from original_client_relay_api import RELAY_BASE
+    if (isinstance(base_url, str) and base_url.rstrip('/') == RELAY_BASE.rstrip('/') and model == 'deepseek-flash'
+            and str(request_id or '').startswith('day-plan:')):
+        return {'reasoning_effort': 'none'}
+    return {}
+
+
 def reasoning_request_parameters(
     base_url: str, model: str, options: Mapping, *, purpose: str | None, enabled: bool,
 ) -> dict[str, object]:
