@@ -159,8 +159,8 @@ async def remember(server, key, meta, channel='client'):
         return  # The chat recovery pass comes by here every 30 s for as long as the row exists.
     row['piano_meta'] = meta
     row.setdefault('piano_completed_at', datetime.now(timezone.utc).isoformat())
-    # This projection is consumed by the existing durable memory outbox.
-    await store_rows.save(server)
+    # This projection is consumed by the existing durable memory outbox. The recording exists: saved now or later.
+    await store_rows.or_later(store_rows.save, server)
 
 
 def memory_rows(row):

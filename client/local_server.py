@@ -1620,6 +1620,29 @@ _STORE_BACKUP_SECONDS = 60
 _store_backup_at = 0.0
 
 
+_STORE_LEFTOVER = _re.compile(r"\.state\.json(?:\.bak)?\.[a-z0-9_]{8}\.tmp")
+_STORE_LEFTOVER_SECONDS = 10
+
+
+def _clear_store_leftovers(root):
+    """A program that was killed in the middle of a save left its half-written copy behind, as big as the store itself.
+    Only files with exactly that name go, and only when nobody has written to them for some seconds: another Olivia
+    may be saving at this moment (Windows also refuses to delete a file that is open)."""
+    if root is None:
+        return
+    try:
+        names = [name for name in _os.listdir(root) if _STORE_LEFTOVER.fullmatch(name)]
+    except OSError:
+        return
+    for name in names:
+        try:
+            path = root / name
+            if path.is_file() and not path.is_symlink() and abs(time.time() - path.stat().st_mtime) > _STORE_LEFTOVER_SECONDS:
+                path.unlink()
+        except OSError:
+            continue
+
+
 def _submit_store_state(full=True):
     global _store_state_error_code, _store_last_write
     _require_store_state_available()
@@ -1699,15 +1722,18 @@ def _renew_store_backup(root):
 
 
 async def _store_upkeep_loop(interval=60.0):
-    """Without a new message: repeat a save that failed, read a file again that could not be read at the start, and
-    renew a backup the last quick save left behind. When none is due nothing is read or written. A disk that keeps
-    refusing is asked less and less often."""
-    delay = interval
+    """Without a new message: repeat a save that failed (and start the media jobs that waited for it), read a file again
+    that could not be read at the start, and renew a backup the last quick save left behind. When none is due nothing is
+    read or written. A disk that keeps refusing is asked less and less often."""
+    delay, cleared = interval, False
     while True:
         await asyncio.sleep(delay)
         root = _state_root()
         if root is None:
             continue
+        if not cleared:  # Once more after the start: a program restarted right after it was killed left a fresh one.
+            cleared = True
+            await asyncio.wrap_future(_store_writer.submit(_clear_store_leftovers, root))
         try:
             if isinstance(_store_state_error_code, _SaveFailed):
                 await _persist_store_state_async()
@@ -1715,6 +1741,7 @@ async def _store_upkeep_loop(interval=60.0):
                 _load_store_state()
                 _require_store_state_available()
             await asyncio.wrap_future(_store_writer.submit(_renew_store_backup, root))
+            _resume_media_after_save()
             delay = interval
         except Exception as exc:  # noqa: BLE001 - whatever goes wrong, the next round must still come
             _safe_log("store_upkeep_failed", error_code=_diagnostic_code("STORE_UPKEEP", exc))
@@ -2295,6 +2322,7 @@ async def _migrate_official_history(
     )
 # A file-only Mem0 profile owns the same canonical state root on restart; load
 # only after the validated conversation adapter has selected that root.
+_clear_store_leftovers(_state_root())  # First: on a full disk this is the room the next save needs.
 _load_store_state(waits=(0.1, 0.2, 0.4, 0.8, 1.5))
 emotion_triage = LetterEmotionTriage(letters_adapter.gateway)
 media_semaphore = asyncio.Semaphore(1)
@@ -2308,8 +2336,36 @@ reply_jobs: dict[str, asyncio.Task] = {}
 media_jobs: dict[str, asyncio.Task] = {}
 
 
+_media_waits_for_save = False
+
+
 def _persist_media_state() -> None:
     _persist_store_state()
+
+
+def _persist_media_state_or_later() -> bool:
+    """For a result that is already made: it is shown and kept even while the disk refuses, and the upkeep
+    loop saves it. ``_persist_media_state`` raises and belongs before an order. Returns whether it is saved already."""
+    global _media_waits_for_save
+    try:
+        _persist_media_state()
+        return True
+    except (OSError, StoreStateUnavailable):
+        _media_waits_for_save = True
+        _safe_log("media_state_saved_later", error_code=StoreStateUnavailable.code)
+        return False
+
+
+def _resume_media_after_save() -> None:
+    """The file can be written again: start the media jobs that waited for it, tell the world about finished ones."""
+    global _media_waits_for_save
+    if not _media_waits_for_save:
+        return
+    _media_waits_for_save = False
+    _schedule_pending_media_jobs()
+    for letter in store.letters:
+        if letter.get('media_world_status') == 'PENDING':
+            _sync_media_delivery_world(letter)
 
 
 async def _voice_plan_for_letter(
@@ -2667,7 +2723,9 @@ async def handler(request: web.Request):
         except StoreStateUnavailable:
             # Only a file that could not be read is read again. After a save that failed, memory is ahead of the file
             # (chat messages, finished replies) and running work holds its lists and rows: reading the file again
-            # would drop them. The route took back its own change; the upkeep loop saves the rest.
+            # would drop them. So a route that ends here has taken back its own change and ordered nothing; one whose
+            # change had already happened elsewhere (an order placed, a letter sent) answers normally instead, and the
+            # upkeep loop saves it. A finished call is the exception: it is kept and reported once more by its page.
             if _store_state_error_code is not None and not isinstance(_store_state_error_code, _SaveFailed):
                 _load_store_state()
             _safe_log(
@@ -4252,7 +4310,7 @@ async def _attach_task_video(letter, task_id) -> list:
     _record_published_media(letter, reply_text=letter.get('reply_text', ''),
                             delivery_id=letter.get('private_world_delivery_id', ''),
                             path=output, components=('music',), presentation='video')
-    _persist_media_state()
+    _persist_media_state_or_later()
     return []
 
 
@@ -4292,7 +4350,7 @@ async def _attach_task_song(letter, task_id) -> list:
     _record_published_media(letter, reply_text=letter.get('reply_text', ''),
                             delivery_id=letter.get('private_world_delivery_id', ''),
                             path=output, components=('music',), presentation='audio')
-    _persist_media_state()
+    _persist_media_state_or_later()
     return []
 
 
@@ -5584,8 +5642,15 @@ async def route(
         if row is None: return err(404, 'IMAGE_NOT_FOUND', {})
         from original_client_letter_contract import _published
         if not _published(row, now=None): return err(409, 'IMAGE_NOT_PUBLISHED', {})
+        before = {key: row[key] for key in ('image_delivery_status', 'image_world_status') if key in row}
         row.update(image_delivery_status='DELIVERED', image_world_status='PENDING')
-        _persist_store_state()
+        try:
+            _persist_store_state()
+        except BaseException:
+            for key in ('image_delivery_status', 'image_world_status'):
+                row.pop(key, None)
+            row.update(before)
+            raise
         from runtime.image_understanding import commit_image_memory
         import sys
         await commit_image_memory(sys.modules[__name__], row)
@@ -5607,7 +5672,10 @@ async def route(
             else:
                 return err(405,'METHOD_NOT_ALLOWED',{})
             from runtime.image_assets import save_wardrobe_catalog
-            await asyncio.to_thread(save_wardrobe_catalog, _local_data_root(), result)
+            try:
+                await asyncio.to_thread(save_wardrobe_catalog, _local_data_root(), result)
+            except OSError:  # The cloud has done what was asked; its picture list is saved on the next visit.
+                _safe_log('wardrobe_catalog_not_saved')
             if diary_store is not None:
                 try:
                     diary_store.remember_wardrobe(result, datetime.now(timezone.utc))
@@ -5720,7 +5788,8 @@ async def route(
                     raise ValueError('RELATIONSHIP_REQUEST_INVALID')
                 relationship_lite.change_route(relationship_lite.ledger(server), body['route'], body['version'])
                 _refresh_contact_relationship_projection()
-                await _persist_store_state_async()
+                # The route is changed in its own ledger; the rows only repeat it.
+                await store_rows.or_later(_persist_store_state_async)
                 return ok(relationship_lite.details(server))
             return err(405, 'METHOD_NOT_ALLOWED', {})
         except ValueError as exc:
@@ -6597,7 +6666,7 @@ async def route(
         replacement_id = retried.get("data", {}).get("letter_id")
         if isinstance(replacement_id, str) and replacement_id != lid:
             original["superseded_by"] = replacement_id
-            _persist_store_state()
+            await store_rows.or_later(_persist_store_state)  # The new letter is saved and on its way already.
         return retried
     if p == "/toy/letter/share":
         return not_implemented("LETTER_SHARE_NOT_IMPLEMENTED")
@@ -6706,8 +6775,8 @@ def _record_published_media(letter: dict, *, reply_text: str, delivery_id: str,
     letter['media_world_status'] = 'PENDING'
     # Persist the playable letter and its receipt before publishing world facts.
     # A crash after this point can replay the same idempotent events on startup.
-    _persist_media_state()
-    _sync_media_delivery_world(letter)
+    if _persist_media_state_or_later():
+        _sync_media_delivery_world(letter)
     from runtime.private_world.plan_closure import schedule_settle
     schedule_settle(sys.modules[__name__], letter)
 
@@ -6735,7 +6804,14 @@ async def _render_media_job(letter_id: str, content: str, reply_text: str, reply
         if not still_current():
             return
         letter["media_status"] = "PROCESSING"
-        _persist_media_state()
+        try:
+            _persist_media_state()
+        except (OSError, StoreStateUnavailable):
+            # Nothing is ordered yet. It waits as before and is started again once the file can be written.
+            global _media_waits_for_save
+            letter["media_status"] = "PENDING"
+            _media_waits_for_save = True
+            return
         music_environment = dict(_os.environ)
         if letter.get('material', {}).get('original_output'):
             from runtime.media.music_options import validate
@@ -6747,7 +6823,7 @@ async def _render_media_job(letter_id: str, content: str, reply_text: str, reply
             letter["media_status"] = "UNAVAILABLE"
             letter["media_error_code"] = "MEDIA_PROVIDER_UNAVAILABLE"
             letter["media_retryable"] = True
-            _persist_media_state()
+            _persist_media_state_or_later()
             return
         output_path = output_dir / f"{letter_id}.mp4"
         video_enabled = letter.get("reply_video_enabled", reply_mode != "voice_reply") is True
@@ -6785,12 +6861,12 @@ async def _render_media_job(letter_id: str, content: str, reply_text: str, reply
                         return
                     letter["reply_audio_url"] = f"http://127.0.0.1:{PORT}/toy/media/{audio_path.name}"
                     letter["reply_audio_duration"] = metadata["duration_seconds"]
-                    _persist_media_state()
+                    _persist_media_state_or_later()
                 if reply_mode == "voice_reply":
                     letter.update(media_status="COMPLETED", media_error_code=None, media_retryable=False)
                     _record_published_media(letter, reply_text=reply_text, delivery_id=delivery_id,
                         path=audio_path, components=('speech',), presentation='audio')
-                    _persist_media_state()
+                    _persist_media_state_or_later()
                     return
             if reply_mode == ReplyMode.SPOKEN_VIDEO.value:
 
@@ -6916,7 +6992,7 @@ async def _render_media_job(letter_id: str, content: str, reply_text: str, reply
                 + (('cover',) if letter.get('music_provider') == 'ace_step_xl_cover' else ('music',)))
             _record_published_media(letter, reply_text=reply_text, delivery_id=delivery_id,
                 path=output_path, components=components, presentation='video' if video_enabled else 'audio')
-            _persist_media_state()
+            _persist_media_state_or_later()
         except (
             CloudError,
             ReplyMediaError,
@@ -6946,14 +7022,14 @@ async def _render_media_job(letter_id: str, content: str, reply_text: str, reply
             if reply_mode == 'voice_song_video' and letter.get('reply_audio_url'):
                 _record_published_media(letter, reply_text=reply_text, delivery_id=delivery_id,
                     path=output_dir / f'{letter_id}-speech.wav', components=('speech',), presentation='audio')
-            _persist_media_state()
+            _persist_media_state_or_later()
 
         except Exception as exc:
             # A background worker must never leave a completed text reply stuck processing.
             if still_current():
                 _record_media_job_failure(exc, stage, environment)
                 letter.update(media_status="UNAVAILABLE", media_error_code="MEDIA_PROVIDER_UNAVAILABLE", media_retryable=True)
-                _persist_media_state()
+                _persist_media_state_or_later()
 
 
 def _schedule_media_job(letter_id: str, content: str, reply_text: str, reply_mode: str) -> None:
@@ -8045,7 +8121,7 @@ async def _generate_reply_billed(letter_id, content, *, idempotency_key=None):
         "voice_reply", "singing_video", "voice_song_video",
     }:
         letter["media_status"] = "PENDING"
-        _persist_media_state()
+        _persist_media_state_or_later()
         _schedule_media_job(letter_id, content, result.text, exact_mode)
 
     letters_adapter.remember_conversation(content, result.text)

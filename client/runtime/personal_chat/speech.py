@@ -6,6 +6,7 @@ import hashlib
 import time
 
 from runtime import output_language
+from runtime.store_rows import or_later
 from runtime.ui_i18n_backend import tr
 
 
@@ -91,6 +92,8 @@ async def deliver(server,row,send):
     directory=server._state_root()/'media'/'speech'/row['letter_id']
     directory.mkdir(parents=True,exist_ok=True)
     output=directory/filename(script['title'])
+    if row.get('speech_failure_notice') and not row.get('speech_task_id') and not (directory/'request.json').is_file():
+        return  # He was told it failed and nothing was ordered: only his asking again orders one.
     api=RemoteGeneration(os.environ.get('OLIVIA_GPU_API_URL',''),os.environ.get('OLIVIA_GPU_API_KEY',''))
     row.update(speech_status='GENERATING')
     await persist_chat(server)
@@ -115,7 +118,8 @@ async def deliver(server,row,send):
             row['speech_result']=task.get('speech',result)
     validate(output)
     row.update(speech_status='READY',speech_file=str(output),speech_delivery_status='SENDING')
-    await persist_chat(server)  # Reserve the outbound operation before touching QQ.
+    # Reserve the outbound operation before touching QQ. The audio is made: it goes out even while nothing can be saved.
+    await or_later(persist_chat,server)
     try:
         receipt=await send.file(output,output.name)
         if not receipt:
@@ -124,13 +128,13 @@ async def deliver(server,row,send):
         from .qq import QQFileRejected
         if isinstance(exc, QQFileRejected):
             row['speech_delivery_status']='FAILED'
-            await persist_chat(server)
+            await or_later(persist_chat,server)
             raise
         row['speech_delivery_status']='UNKNOWN'
-        await persist_chat(server)
+        await or_later(persist_chat,server)
         raise
     row.update(speech_delivery_status='DELIVERED',speech_delivery_receipt=str(receipt))
-    await persist_chat(server)
+    await or_later(persist_chat,server)
     # Retain the server result until QQ confirms file acceptance. Otherwise a
     # failed send plus missing local file could no longer recover this order.
     from runtime.gpu_cleanup import acknowledge_result

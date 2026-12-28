@@ -497,11 +497,20 @@ async def prepare(server, row, content, text, *, channel='letter', on_ready=None
                 pass
 
 
+async def _save_started(server, row):
+    """Before a new order this raises when the row cannot be saved, and nothing is ordered. A photo ordered earlier (its
+    receipt is required) is only fetched again, saved or not."""
+    if row.get('image_receipt_required'):
+        await store_rows.or_later(store_rows.save, server)
+    else:
+        await store_rows.save(server)
+
+
 async def _prepare_once(server, row, content, text, *, channel='letter', on_ready=None):
     settings = row.setdefault('image_reply_settings', server.video_reply_settings_store.image_snapshot())
     if row.get('image_status') == 'COMPLETED':
         # A previous final state write may have failed after validating the file.
-        await store_rows.save(server)
+        await store_rows.or_later(store_rows.save, server)
         return
     if row.get('image_status') in ('COMPLETED', 'SKIPPED', 'FAILED'):
         return
@@ -539,9 +548,12 @@ async def _prepare_once(server, row, content, text, *, channel='letter', on_read
             changes = {**changes, 'image_charge': charge}     # 1130: what this photo cost, for the failure notice
         if any(row.get(key) != value for key, value in changes.items()):
             row.update(changes)
-            server._persist_store_state()
+            try:
+                server._persist_store_state()
+            except (OSError, RuntimeError):
+                pass  # Called from inside the order: a photo already ordered goes on, the upkeep loop saves this.
     api.progress = progress
-    row['image_status'] = 'PLANNING'; progress('planning', {}); await store_rows.save(server)
+    row['image_status'] = 'PLANNING'; progress('planning', {}); await _save_started(server, row)
     receipt = None
     try:
         identity = str(row.get('letter_id') or row.get('exchange_id') or row.get('id'))
@@ -638,7 +650,7 @@ async def _prepare_once(server, row, content, text, *, channel='letter', on_read
             _validate_output(p, settings['resolution'])
         if on_ready is not None and not path.exists():
             await on_ready()
-        row['image_status'] = 'GENERATING';await store_rows.save(server)
+        row['image_status'] = 'GENERATING';await _save_started(server, row)
         progress('waiting', {})
         # QQ media bypasses the shared letter-media lock.
         from contextlib import nullcontext
@@ -686,7 +698,7 @@ async def _prepare_once(server, row, content, text, *, channel='letter', on_read
     finally:
         if receipt is not None and receipt.is_file():
             row['image_receipt_required'] = True
-        await store_rows.save(server)
+        await store_rows.or_later(store_rows.save, server)
 
 
 async def _server_photo(server, row, content, text, api, photo_id, settings, progress, channel, on_ready):
@@ -724,13 +736,13 @@ async def _server_photo(server, row, content, text, api, photo_id, settings, pro
         raise ValueError('IMAGE_GENERATION_BINDING_CHANGED')
     _check_receipt(receipt, fingerprint, payload, row.get('image_receipt_required', False))
     row['image_server_planned'] = True
-    await store_rows.save(server)
+    await _save_started(server, row)
     def validate(output):
         _validate_output(output, settings['resolution'])
     if on_ready is not None and not path.exists():
         await on_ready()
     row['image_status']='GENERATING'
-    await store_rows.save(server)
+    await _save_started(server, row)
     from contextlib import nullcontext
     try:
         async with (nullcontext() if channel=='qq' else server.media_semaphore):
@@ -745,7 +757,7 @@ async def _server_photo(server, row, content, text, api, photo_id, settings, pro
             row['share_video_event'] = shared
         if row.get('share_video_photo_fallback'):
             raise ValueError('IMAGE_PLAN_INVALID')
-        await store_rows.save(server)
+        await store_rows.or_later(store_rows.save, server)
         return
     plan=task.get('media_plan')
     if (not isinstance(plan,dict) or plan['photo_type'] not in PHOTO_TYPES or plan['room'] not in ROOMS

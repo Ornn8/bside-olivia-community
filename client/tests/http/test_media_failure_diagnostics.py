@@ -62,6 +62,7 @@ def test_media_failure_logs_only_stage_type_and_safe_code(tmp_path, failure_stag
         "asyncio": asyncio, "store": SimpleNamespace(letters=[letter]),
         "media_semaphore": asyncio.Semaphore(1), "video_media_semaphore": asyncio.Semaphore(1),
         "_persist_media_state": lambda: None,
+        "_persist_media_state_or_later": lambda: True,
         "MappingProxyType": MappingProxyType, "_os": SimpleNamespace(environ=env),
         "_local_data_root": lambda environment: tmp_path,
         "require_breeze_hardware": fail if failure_stage == "prepare" else lambda: None,

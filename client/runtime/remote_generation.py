@@ -499,9 +499,14 @@ class RemoteGeneration:
             task = recovered
         if receipt:
             temporary_receipt = receipt.with_suffix('.tmp')
-            temporary_receipt.write_text(json.dumps({'fingerprint': fingerprint,
-                'submission': submission, 'task_id': task['task_id']}), encoding='utf-8')
-            temporary_receipt.replace(receipt)
+            try:
+                temporary_receipt.write_text(json.dumps({'fingerprint': fingerprint,
+                    'submission': submission, 'task_id': task['task_id']}), encoding='utf-8')
+                temporary_receipt.replace(receipt)
+            except OSError:
+                # The order is placed. The receipt written before it holds its request number, which gives this same
+                # order again, so the wait for the result goes on.
+                pass
         progress('generation', task)
         if task.get('stage') == 'skipped':
             return task

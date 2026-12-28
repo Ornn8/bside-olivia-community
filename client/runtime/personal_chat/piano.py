@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 from runtime import piano
+from runtime.store_rows import or_later
 from runtime.ui_i18n_backend import tr
 
 
@@ -77,6 +78,8 @@ async def deliver(server, row, send):
     directory = server._state_root() / 'media' / 'piano' / row['letter_id']
     directory.mkdir(parents=True, exist_ok=True)
     output = directory / 'recording.mp3'
+    if row.get('piano_failure_notice') and not (directory / 'request.json').is_file():
+        return  # He was told it failed and nothing was ordered: only his asking again orders one.
     api = RemoteGeneration(os.environ.get('OLIVIA_GPU_API_URL', ''), os.environ.get('OLIVIA_GPU_API_KEY', ''))
     row['piano_original_max_seconds'] = caps.get('original_max_seconds', 480)
     row['piano_status'] = 'GENERATING'
@@ -88,7 +91,7 @@ async def deliver(server, row, send):
     meta = piano.validate_meta(task.get('piano_meta'), **options)
     row.update(piano_task_id=task['task_id'], piano_meta=meta, piano_status='READY',
                piano_file=str(output), piano_delivery_status='SENDING')
-    await persist_chat(server)
+    await or_later(persist_chat, server)  # The recording is made: it goes out even while nothing can be saved.
     try:
         receipt = await send.file(output, filename(meta['title']))
         if not receipt:
@@ -96,10 +99,10 @@ async def deliver(server, row, send):
     except BaseException as exc:
         from .qq import QQFileRejected
         row['piano_delivery_status'] = 'FAILED' if isinstance(exc, QQFileRejected) else 'UNKNOWN'
-        await persist_chat(server)
+        await or_later(persist_chat, server)
         raise
     row.update(piano_delivery_status='DELIVERED', piano_delivery_receipt=str(receipt))
-    await persist_chat(server)
+    await or_later(persist_chat, server)
     from runtime.private_world.plan_closure import schedule_settle
     schedule_settle(server, row)  # a promise of this reply to play it is done
     await finish_delivery(server, row, send)
@@ -112,7 +115,7 @@ async def finish_delivery(server, row, send):
     # Reserve the explanatory message separately; uncertain ACKs never resend it.
     if row.get('piano_notice_status') not in {'SENDING', 'UNKNOWN', 'DELIVERED'}:
         row['piano_notice_status'] = 'SENDING'
-        await persist_chat(server)
+        await or_later(persist_chat, server)
         try:
             receipt = await send(piano.completion_text(row['piano_meta'],
                 source=row.get('piano_input', {}).get('source', 'midi'),
@@ -124,10 +127,10 @@ async def finish_delivery(server, row, send):
             row['piano_notice_status'] = 'UNKNOWN'
             raise
         finally:
-            await persist_chat(server)
+            await or_later(persist_chat, server)
     if not row.get('piano_cleanup_recorded'):
         from runtime.gpu_cleanup import acknowledge_result
         api = RemoteGeneration(os.environ.get('OLIVIA_GPU_API_URL', ''), os.environ.get('OLIVIA_GPU_API_KEY', ''))
         await acknowledge_result(api, row['piano_task_id'], row['piano_file'])
         row['piano_cleanup_recorded'] = True
-        await persist_chat(server)
+        await or_later(persist_chat, server)

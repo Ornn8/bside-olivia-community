@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import inspect
 import json
+import logging
 import os
 import time
 
+log = logging.getLogger(__name__)
 ROWS = ('letters', 'personal_chats')
 RECENT = 300                   # the newest rows of a collection are written out afresh on every save
 SETTLED_SECONDS = 2 * 86400    # and so is every row younger than this
@@ -100,6 +102,21 @@ async def save(server):
     result = getattr(server, '_persist_store_state_async', server._persist_store_state)()
     if inspect.isawaitable(result):
         await result
+
+
+async def or_later(save, *args):
+    """``await or_later(save, server)``: a save for something that has already happened outside this program - an order
+    was placed, a finished result was fetched, a file went out. A disk that refuses right now must not turn it into a
+    failure: the change stays in memory and the upkeep loop saves it as soon as there is room. Before an order is placed
+    call the save itself, which raises. Returns whether it is saved already."""
+    try:
+        result = save(*args)
+        if inspect.isawaitable(result):
+            await result
+        return True
+    except (OSError, RuntimeError) as exc:
+        log.warning('STORE_SAVED_LATER %s', type(exc).__name__)
+        return False
 
 
 class Follower:

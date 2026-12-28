@@ -13,6 +13,7 @@ from runtime.reply.character_emotion_context import rebind_expression_context
 from runtime.reply.companion_decision import ERROR_CODES as _JEV_PORT_ERRORS
 from runtime.cloud_policy import get_policy
 from runtime import proactive_config, ui_language
+from runtime.store_rows import or_later
 from runtime.ui_i18n_backend import tr
 from runtime.reply.proactive_runtime import unprompted
 from .qq_faces import face_labels
@@ -155,11 +156,11 @@ def photo_failure_text(row):
 
 
 async def delivery_notice(row, send, persist, key, text):
-    """At most one attempt per notice, including uncertain platform delivery."""
+    """At most one attempt per notice, including uncertain platform delivery. It is said even while nothing can be saved."""
     if row.get(key):
         return
     row[key] = 'SENDING'
-    await persist_state(persist)
+    await or_later(persist)
     try:
         receipt = await send(text)
         row[key] = 'DELIVERED' if isinstance(receipt, (str, int)) and not isinstance(receipt, bool) and str(receipt) else 'UNKNOWN'
@@ -169,7 +170,7 @@ async def delivery_notice(row, send, persist, key, text):
     except Exception:
         row[key] = 'UNKNOWN'
     finally:
-        await persist_state(persist)
+        await or_later(persist)
 
 
 class PersonalChatService:
@@ -925,7 +926,7 @@ class PersonalChatService:
             return
         async def deliver():
             try:
-                await persist_state(self.persist)
+                await or_later(self.persist)  # A new order is saved by the photo itself; this one may be made already.
                 if callable(self.prepare_photo):
                     await self.prepare_photo(row, send)
                 await self.photo(row, send)
@@ -936,7 +937,7 @@ class PersonalChatService:
                     # A photo turn that already said its line stays delivered; the notice below tells the user.
                     row.update(delivery_status='FAILED', letter_status='FAILED',
                                error_code='PERSONAL_CHAT_IMAGE_UNAVAILABLE')
-                    await persist_state(self.persist)
+                    await or_later(self.persist)
                 if primary_image and row.get('image_status') in {'FAILED', 'SKIPPED'}:
                     await photo_notice(row, send, self.persist, 'failure', photo_failure_text(row))
             except asyncio.CancelledError:
@@ -949,13 +950,13 @@ class PersonalChatService:
                     if primary_image and row.get('delivery_status') != 'DELIVERED':
                         row.update(delivery_status='DELIVERY_UNCONFIRMED', letter_status='PROCESSING',
                                    error_code='PERSONAL_CHAT_DELIVERY_UNCONFIRMED')
-                    await persist_state(self.persist)
+                    await or_later(self.persist)
                     return
                 row['image_error_code'] = 'PERSONAL_CHAT_IMAGE_UNAVAILABLE'
                 if primary_image and row.get('delivery_status') != 'DELIVERED':
                     row.update(delivery_status=('SENDING' if row.get('image_delivery_status') in {'SENDING', 'UNKNOWN'} else 'FAILED'),
                                letter_status='FAILED', error_code='PERSONAL_CHAT_IMAGE_UNAVAILABLE')
-                await persist_state(self.persist)
+                await or_later(self.persist)
                 if primary_image and row.get('image_delivery_status') != 'DELIVERED':
                     detail = photo_money_words(row)[0] + photo_error_words(row)       # 1130: the code, and whether it was charged
                     await photo_notice(row, send, self.persist, 'failure',
@@ -1056,25 +1057,25 @@ class PersonalChatService:
             row['image_revive_code'] = code if isinstance(code, str) else 'IMAGE_GENERATION_FAILED'
             if not (code in REVIVE_TRANSIENT and row['image_revive_rounds'] < REVIVE_ROUNDS):
                 row['image_revive'] = 'GAVE_UP'      # never mentioned to her: the last word about this photo was already said
-            await persist_state(self.persist)
+            await or_later(self.persist)
             return False
         if callable(getattr(send, 'is_available', None)) and not send.is_available():
             row['image_revive_rounds'] -= 1          # the connection dropped while fetching: not a try
-            await persist_state(self.persist)
+            await or_later(self.persist)
             return False
         await delivery_notice(row, send, self.persist, 'image_revive_notice', photo_revive_text())
         row['image_revive'] = 'SENDING'
-        await persist_state(self.persist)
+        await or_later(self.persist)
         try:
             receipt = await send.image(work['prepared_image'])
             if isinstance(receipt, bool) or not isinstance(receipt, (str, int)) or not str(receipt):
                 raise RuntimeError('QQ_SEND_UNCONFIRMED')
         except BaseException:
             row['image_revive'] = 'UNKNOWN'          # never resent: it may already be on her screen
-            await persist_state(self.persist)
+            await or_later(self.persist)
             raise
         row.update(image_revive='DONE', image_revive_receipt=str(receipt), image_revived_at=datetime.now().timestamp())
-        await persist_state(self.persist)
+        await or_later(self.persist)
         return True
 
     def _schedule_speech(self,row,send):
@@ -1100,7 +1101,7 @@ class PersonalChatService:
                         row['cover_error_code'] = cover_chat.error_code(exc)
                         if row.get('cover_status') not in {'FAILED', 'UNKNOWN'}:
                             row['cover_status'] = 'FAILED'
-                        await persist_state(self.persist)
+                        await or_later(self.persist)
                         # One plain message with the reason and its code, whatever stage it failed in.
                         await delivery_notice(row, send, self.persist, 'cover_failure_notice',
                                               cover_chat.failure_words(exc, sing_back=cover_chat.is_sing_back(row)))
@@ -1124,7 +1125,7 @@ class PersonalChatService:
                 except Exception:
                     if row.get('piano_delivery_status') not in {'SENDING', 'UNKNOWN', 'DELIVERED'}:
                         row['piano_status'] = 'FAILED'
-                        await persist_state(self.persist)
+                        await or_later(self.persist)
                         await delivery_notice(row, send, self.persist, 'piano_failure_notice',
                                               tr('这次钢琴录音暂时没能完成，请稍后再试。'))
                 finally:
@@ -1159,7 +1160,7 @@ class PersonalChatService:
             except Exception:
                 if row.get('speech_delivery_status') not in {'SENDING','UNKNOWN','DELIVERED'}:
                     row['speech_status']='FAILED'
-                    await persist_state(self.persist)
+                    await or_later(self.persist)
                     await delivery_notice(row,send,self.persist,'speech_failure_notice',
                         tr('这段音频暂时没能生成成功，稿子已经保留，稍后可以重试。'))
             finally:

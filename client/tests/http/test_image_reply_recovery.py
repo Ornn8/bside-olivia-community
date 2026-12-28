@@ -90,8 +90,7 @@ def test_completed_photo_survives_state_save_failure_without_new_charge(tmp_path
                 if len(saves) == 1:
                     raise OSError('synthetic state write failure')
         server._persist_store_state = persist
-        with pytest.raises(OSError):
-            await image_reply.prepare(server, row, 'photo', 'Okay')
+        await image_reply.prepare(server, row, 'photo', 'Okay')
         assert row['image_status'] == 'COMPLETED'
         assert Path(row['prepared_image']).is_file()
         assert 'image_error_code' not in row

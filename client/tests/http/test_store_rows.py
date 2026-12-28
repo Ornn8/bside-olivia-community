@@ -372,14 +372,14 @@ def test_a_file_another_program_really_holds_is_left_alone_and_read_once_it_lets
         'chat-0', 'chat-1', 'chat-2', 'came-meanwhile', 'later']
 
 
-def send_letter(server, content):
+def send_letter(server, content, path='/toy/letter/send'):
     from aiohttp import web
     from aiohttp.test_utils import TestClient, TestServer
     async def send():
         app = web.Application()
         app.router.add_route('*', '/{tail:.*}', server.handler)
         async with TestClient(TestServer(app, access_log=None)) as client:
-            response = await client.post('/toy/letter/send', json={'content': content})
+            response = await client.post(path, json=content if isinstance(content, dict) else {'content': content})
             return response.status, await response.json()
     return asyncio.run(send())
 
