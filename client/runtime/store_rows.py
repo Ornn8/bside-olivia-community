@@ -38,6 +38,9 @@ class Snapshot:
             parts.append(_encode(name).encode() + b': ' + text)
         return b'{' + b', '.join(parts) + b'}'
 
+    def same(self, other) -> bool:
+        return other is not None and self.rows == other.rows and self.rest == other.rest
+
     def items(self):
         for name in ROWS:
             yield from self.rows.get(name, ())
@@ -126,7 +129,7 @@ def signature(path):
     return found.st_mtime_ns, found.st_size, found.st_ino
 
 
-_saved = None   # (path, signature, Snapshot) of the last file this process wrote
+_saved = {}     # path -> (signature, Snapshot) of the files as this process last wrote them
 
 
 def _name(path):
@@ -134,14 +137,10 @@ def _name(path):
 
 
 def publish(path, snapshot):
-    global _saved
-    version = signature(path)
-    _saved = None if version is None else (_name(path), version, snapshot)
+    _saved[_name(path)] = signature(path), snapshot
 
 
 def saved(path):
     """The Snapshot this file holds, or None when this process did not write the file as it is now."""
-    current = _saved
-    if current is None or current[0] != _name(path) or signature(path) != current[1]:
-        return None
-    return current[2]
+    version, snapshot = _saved.get(_name(path), (None, None))
+    return snapshot if version is not None and signature(path) == version else None

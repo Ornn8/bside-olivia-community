@@ -222,3 +222,92 @@ def test_relationship_tables_follow_changed_and_deleted_rows(server, monkeypatch
     server._persist_store_state()
     assert seen == [['chat-0', 'chat-1', 'chat-2'], ['chat-1'], []]
     assert queued() == {'chat-1', 'chat-2'}
+
+
+def count_writes(server, monkeypatch):
+    writes, original = [], server._atomic_write_store_file
+    monkeypatch.setattr(server, '_atomic_write_store_file', lambda path, data: (writes.append(path.name), original(path, data))[1])
+    return writes
+
+
+def test_a_save_without_a_change_leaves_both_files_alone(server, monkeypatch, tmp_path):
+    """12-28: a backend nobody talked to wrote 1.6 GB a minute, the same 45 MB over and over."""
+    server.store.personal_chats[:] = chats(400)
+    writes = count_writes(server, monkeypatch)
+    server._persist_store_state()
+    assert writes == ['state.json', 'state.json.bak']
+    async def many():
+        for _ in range(5):
+            await server._persist_store_state_async()
+            server._persist_store_state()
+    asyncio.run(many())
+    assert len(writes) == 2
+    server.store.personal_chats[399]['plan']['a']['深'] = 'neu'
+    server._persist_store_state()
+    assert writes[2:] == ['state.json', 'state.json.bak']
+    for lost in ('state.json', 'state.json.bak'):          # deleted or changed by someone else: written again
+        (tmp_path / lost).unlink()
+        server._persist_store_state()
+        assert writes[4:] == [lost]
+        del writes[4:]
+    (tmp_path / 'state.json').write_text('{}', encoding='utf-8')
+    server._persist_store_state()
+    assert read(tmp_path / 'state.json')['personal_chats'][399]['plan']['a']['深'] == 'neu'
+
+
+def test_a_save_that_failed_is_written_by_the_next_one_without_a_new_change(server, monkeypatch, tmp_path):
+    server.store.personal_chats[:] = chats(3)
+    server._persist_store_state()
+    original = server._atomic_write_store_file
+    def full_disk(path, data):
+        raise server.StoreStateUnavailable(server.StoreStateUnavailable.code)
+    monkeypatch.setattr(server, '_atomic_write_store_file', full_disk)
+    server.store.settings['kept'] = 1
+    with pytest.raises(server.StoreStateUnavailable):
+        server._persist_store_state()
+    monkeypatch.setattr(server, '_atomic_write_store_file', original)
+    monkeypatch.setattr(server, '_store_state_error_code', None)
+    server._persist_store_state()
+    assert read(tmp_path / 'state.json')['settings'] == {'kept': 1}
+
+
+def test_rows_given_up_on_are_not_saved_again_by_every_recovery_pass(server, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from runtime.personal_chat import backend
+    rows = server.store.personal_chats
+    done = dict(letter_status='COMPLETED', reply_text='好', private_world_status='COMMITTED', daily_life_status='COMMITTED',
+                legacy_memory_delivered=True)
+    rows[:] = chats(6, **done)
+    photo = dict(image_delivery_status='DELIVERED', image_status='COMPLETED', prepared_image=str(tmp_path / 'p.png'),
+                 image_world_status='PENDING', image_description_attempts=3)
+    rows[0].update(photo, image_description_retry_status='TERMINAL_REJECTION')
+    rows[1].update(photo, image_description_retry_status='EXHAUSTED', image_description_retry_at=1)
+    rows[2].update(photo)                                      # its last try is used up: this pass writes that down
+    rows[3].update(photo, image_description={'source': 'generated', 'summary': '一只猫', 'sha256': 'a' * 64,
+                   'observed_at': '2026-12-01T00:00:00+00:00', 'evidence_kind': 'visual_observation'})
+    rows[4].update(candidate_analysis_retry_status='EXHAUSTED', candidate_analysis_attempts=3)
+    def refuse(item): raise ValueError('synthetic: the world store never takes this one')
+    from runtime.private_world.daily_life import DailyLifeStore
+    world = DailyLifeStore(tmp_path / 'life.sqlite3')
+    monkeypatch.setattr(world, 'record_image_observation', refuse)
+    monkeypatch.setattr(server, 'daily_life_runtime', SimpleNamespace(store=world))
+    saves, native = [], server._persist_store_state_async
+    async def saving(): saves.append(1); await native()
+    monkeypatch.setattr(server, '_persist_store_state_async', saving)
+    async def scenario():
+        async def commit_all():
+            for row in list(rows):
+                await backend.recoverable_commit(server, row)
+        service = SimpleNamespace(recover=commit_all)
+        runtime = dict(stop=asyncio.Event(), service=service, status={}, errors={})
+        loop = asyncio.create_task(backend._recover_chat_loop(server, runtime, interval_seconds=.01))
+        await asyncio.sleep(.5)
+        first = len(saves)
+        await asyncio.sleep(.5)
+        runtime['stop'].set()
+        await loop
+        assert runtime['errors'] == {} and len(saves) == first
+    asyncio.run(scenario())
+    assert saves
+    assert rows[2]['image_description_retry_status'] == 'EXHAUSTED' and 'image_description_retry_at' not in rows[1]
+    assert read(tmp_path / 'state.json')['personal_chats'] == rows

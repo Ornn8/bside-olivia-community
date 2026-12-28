@@ -54,7 +54,7 @@ def test_the_saved_rows_give_the_same_memories_in_the_same_order_as_the_file(tmp
     payload, texts = full_store(), store_rows.RowTexts()
     save(tmp_path, payload, texts)
     ours = box(tmp_path, Committer())._read_work(1)
-    monkeypatch.setattr(store_rows, '_saved', None)
+    monkeypatch.setattr(store_rows, '_saved', {})
     outbox = box(tmp_path, Committer())
     file = outbox._read_work(1)
     assert ours == file and len(file.deliveries) >= 6

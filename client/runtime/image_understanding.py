@@ -241,6 +241,16 @@ async def commit_image_memory(server, row):
 
 
 async def _commit_image_memory(server, row):
+    # The recovery loops come back to a waiting row every 30 s, for a picture nobody could describe for as long
+    # as the row exists: the store is saved only when this pass changed the row.
+    saved = dict(row)
+
+    async def save():
+        nonlocal saved
+        if row != saved:
+            await store_rows.save(server)
+            saved = dict(row)
+
     if row.get('image_delivery_status') == 'DELIVERED':
         row.setdefault('image_delivered_at', datetime.now(timezone.utc).isoformat())
         if not row.get('image_description') and row.get('prepared_image') and not row.get('contact_asset'):
@@ -258,7 +268,7 @@ async def _commit_image_memory(server, row):
                 # not restore the budget for an uncertain, potentially paid call.
                 row['image_description_attempts'] = attempts + 1
                 try:
-                    await store_rows.save(server)
+                    await save()
                 except Exception:
                     row['image_description_attempts'] = attempts
                     raise
@@ -284,11 +294,10 @@ async def _commit_image_memory(server, row):
                         row.pop('image_description_retry_at', None)
                     else:
                         row['image_description_retry_at'] = now + min(3600, 60 * 2 ** min(count - 1, 6))
-            await store_rows.save(server)
+    await save()
     evidence = image_evidence(row)
     if not evidence:
         return
-    await store_rows.save(server)
     runtime = getattr(server, 'daily_life_runtime', None)
     if runtime is None:
         row['image_world_status'] = 'PENDING'
@@ -303,7 +312,7 @@ async def _commit_image_memory(server, row):
         except Exception:
             row['image_world_status'] = 'PENDING'
     # The existing memory outbox derives image_memory_rows from this same state.
-    await store_rows.save(server)
+    await save()
 
 
 def _allowed_qq_image_url(url):
@@ -412,6 +421,7 @@ async def understand_incoming(server, event, row):
     row['incoming_image_reasons'] = reasons[:4]
     if reasons:
         log.warning('QQ picture not seen: %s', ', '.join(reasons[:4]))
+    await store_rows.save(server)
     await commit_image_memory(server, row)
 
 

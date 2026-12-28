@@ -1376,6 +1376,7 @@ async def _commit_candidates(server, row):
     if row.get("private_world_status") != "COMMITTED":
         return  # Candidate evidence requires the canonical world delivery first.
     if row.get("candidate_delivery_status") not in {"CREATED", "DUPLICATE", "SKIPPED", "DISABLED"}:
+        before = dict(row)
         if ('candidate_analysis_attempts' not in row
                 and row.get('consumer_error_code') == 'PERSONAL_CHAT_CANDIDATE_UNAVAILABLE'):
             # Existing failed queues already spent this budget before the fix.
@@ -1386,7 +1387,8 @@ async def _commit_candidates(server, row):
                 row.setdefault('candidate_analysis_failure_reason', 'PRIVATE_WORLD_CANDIDATE_ANALYSIS_UNAVAILABLE')
             if row.get('candidate_analysis_retry_status') in {'TERMINAL_REJECTION', 'EXHAUSTED'}:
                 row.pop('candidate_analysis_retry_at', None)
-                await persist_chat(server)
+                if row != before:  # Every recovery pass comes by here for as long as the row exists.
+                    await persist_chat(server)
                 return
         if row.get('origin') == 'proactive':
             row['candidate_delivery_status'] = 'SKIPPED'

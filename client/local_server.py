@@ -1610,20 +1610,27 @@ def _write_store_snapshot(root, snapshot):
     except OSError:
         _store_state_error_code = StoreStateUnavailable.code
         raise StoreStateUnavailable(StoreStateUnavailable.code) from None
-    serialized = snapshot.data()
-    try:
-        _atomic_write_store_file(root / "state.json", serialized)
-    except StoreStateUnavailable:
-        _store_state_error_code = StoreStateUnavailable.code
-        raise
+    state, backup = root / "state.json", root / "state.json.bak"
+    serialized = None
+    if not snapshot.same(store_rows.saved(state)):  # A file that already holds exactly this is left alone.
+        serialized = snapshot.data()
+        try:
+            _atomic_write_store_file(state, serialized)
+        except StoreStateUnavailable:
+            _store_state_error_code = StoreStateUnavailable.code
+            raise
+        store_rows.publish(state, snapshot)
     _store_state_error_code = None
-    store_rows.publish(root / "state.json", snapshot)
     _follow_saved_rows(root, snapshot)
+    if snapshot.same(store_rows.saved(backup)):
+        return
     # A quick save of a big store leaves a recent backup as it is; every full save renews it.
     now = time.monotonic()
+    serialized = snapshot.data() if serialized is None else serialized
     if snapshot.full or len(serialized) < _STORE_BACKUP_BIG or now - _store_backup_at >= _STORE_BACKUP_SECONDS:
         try:
-            _atomic_write_store_file(root / "state.json.bak", serialized)
+            _atomic_write_store_file(backup, serialized)
+            store_rows.publish(backup, snapshot)
             _store_backup_at = now
         except StoreStateUnavailable:
             _safe_log("store_backup_failed", error_code=StoreStateUnavailable.code)
