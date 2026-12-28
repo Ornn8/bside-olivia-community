@@ -69,6 +69,7 @@ from letter_triage import (
 )
 from runtime.media.media_paths import configured_media_path
 from runtime import output_language
+from runtime import store_rows
 from runtime.ui_i18n_backend import tr
 from runtime.media.local_song_library import LocalSongLibrary, LocalSongError
 from music_reply import (
@@ -1409,7 +1410,7 @@ def _fsync_store_directory(root: Path) -> None:
         _os.close(descriptor)
 
 
-def _atomic_write_store_file(path: Path, serialized: str) -> None:
+def _atomic_write_store_file(path: Path, serialized: str | bytes) -> None:
     descriptor: int | None = None
     temporary: Path | None = None
     try:
@@ -1419,10 +1420,11 @@ def _atomic_write_store_file(path: Path, serialized: str) -> None:
             suffix=".tmp",
         )
         temporary = Path(temporary_name)
-        handle = _os.fdopen(descriptor, "w", encoding="utf-8", newline="")
+        data = serialized.encode("utf-8") if isinstance(serialized, str) else serialized
+        handle = _os.fdopen(descriptor, "wb")
         descriptor = None
         with handle:
-            handle.write(serialized)
+            handle.write(data)
             handle.flush()
             _os.fsync(handle.fileno())
         for attempt in range(5):
@@ -1560,9 +1562,19 @@ def _load_store_state() -> None:
 
 
 _store_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="olivia-state-writer")
+_store_capture = threading.Lock()
+_store_texts = store_rows.RowTexts()
+_store_last_write = None
+_store_next_save = None
+_relationship_rows = store_rows.Follower()
+_telemetry_rows = store_rows.Follower()
+_STORE_BACKUP_BIG = 4 << 20
+_STORE_BACKUP_SECONDS = 60
+_store_backup_at = 0.0
 
 
-def _submit_store_state():
+def _submit_store_state(full=True):
+    global _store_state_error_code, _store_last_write
     _require_store_state_available()
     root = _state_root()
     if root is None:
@@ -1581,39 +1593,61 @@ def _submit_store_state():
     }
     # Capture mutable state on the caller thread as its JSON text (a deep copy of a heavy account's store took
     # longer than writing it); write the saves in submission order so a slow older one cannot overwrite a newer one.
-    return _store_writer.submit(_write_store_snapshot, root, json.dumps(payload, ensure_ascii=False, sort_keys=True))
+    with _store_capture:
+        try:
+            snapshot = _store_texts.snapshot(payload, full=full)
+        except UnicodeError:  # text that no file can hold
+            _store_state_error_code = StoreStateUnavailable.code
+            raise StoreStateUnavailable(StoreStateUnavailable.code) from None
+        _store_last_write = _store_writer.submit(_write_store_snapshot, root, snapshot)
+        return _store_last_write
 
 
-def _write_store_snapshot(root, serialized):
-    global _store_state_error_code
+def _write_store_snapshot(root, snapshot):
+    global _store_state_error_code, _store_backup_at
     try:
         root.mkdir(parents=True, exist_ok=True)
     except OSError:
         _store_state_error_code = StoreStateUnavailable.code
         raise StoreStateUnavailable(StoreStateUnavailable.code) from None
+    serialized = snapshot.data()
     try:
         _atomic_write_store_file(root / "state.json", serialized)
     except StoreStateUnavailable:
         _store_state_error_code = StoreStateUnavailable.code
         raise
     _store_state_error_code = None
-    payload = json.loads(serialized)  # the rows as saved, independent of the live store
+    store_rows.publish(root / "state.json", snapshot)
+    _follow_saved_rows(root, snapshot)
+    # A quick save of a big store leaves a recent backup as it is; every full save renews it.
+    now = time.monotonic()
+    if snapshot.full or len(serialized) < _STORE_BACKUP_BIG or now - _store_backup_at >= _STORE_BACKUP_SECONDS:
+        try:
+            _atomic_write_store_file(root / "state.json.bak", serialized)
+            _store_backup_at = now
+        except StoreStateUnavailable:
+            _safe_log("store_backup_failed", error_code=StoreStateUnavailable.code)
+
+
+def _follow_saved_rows(root, snapshot):
+    """Work on the rows as saved, independent of the live store: only those that changed since it last succeeded."""
     committer = globals().get('private_world_relationship_committer')
     if committer is not None and root == _state_root():
         try:
             from runtime.relationship_moments import sync_messages
             from runtime.relationship_batch import BatchQueue
-            rows = [*payload.get('letters', []), *payload.get('personal_chats', [])]
-            sync_messages(committer.ledger, rows)
-            BatchQueue(committer.ledger._database_path).sync(rows, datetime.now(timezone.utc))
+            path = committer.ledger._database_path
+            rows = _relationship_rows.changed(snapshot, (id(committer), str(path)))
+            identities = snapshot.letter_ids()
+            sync_messages(committer.ledger, rows, identities)
+            BatchQueue(path).sync(rows, datetime.now(timezone.utc), identities)
+            _relationship_rows.done(snapshot)
         except (OSError, sqlite3.Error, RuntimeError):
             _safe_log('relationship_cleanup_deferred')
-    from runtime.diagnostics.reply_telemetry import observe_rows
-    observe_rows([*payload.get('letters', []), *payload.get('personal_chats', [])])
-    try:
-        _atomic_write_store_file(root / "state.json.bak", serialized)
-    except StoreStateUnavailable:
-        _safe_log("store_backup_failed", error_code=StoreStateUnavailable.code)
+    from runtime.diagnostics import reply_telemetry
+    observer = reply_telemetry.observer()
+    if observer is not None and reply_telemetry.observe_rows(_telemetry_rows.changed(snapshot, observer)):
+        _telemetry_rows.done(snapshot)
 
 
 def _persist_store_state() -> None:
@@ -1622,16 +1656,52 @@ def _persist_store_state() -> None:
         future.result()
 
 
+class _NextSave:
+    """The save that follows the one being written: everyone who asks meanwhile waits for this same one."""
+
+    def __init__(self, loop):
+        self.loop, self.done, self.started = loop, loop.create_future(), False
+
+    def start(self):
+        self.started = True
+        try:
+            pending = _submit_store_state(full=False)
+        except Exception as exc:
+            self.done.set_exception(exc)
+            return
+        if pending is None:
+            self.done.set_result(None)
+            return
+        pending.add_done_callback(lambda written: self.loop.call_soon_threadsafe(self._finish, written))
+
+    def _finish(self, written):
+        if self.done.done():
+            return
+        if written.exception() is not None:
+            self.done.set_exception(written.exception())
+        else:
+            self.done.set_result(None)
+
+
 async def _persist_store_state_async() -> None:
-    pending = _submit_store_state()
-    if pending is None:
+    global _store_next_save
+    _require_store_state_available()
+    if _state_root() is None:
         return
-    future = asyncio.wrap_future(pending)
+    loop = asyncio.get_running_loop()
+    save = _store_next_save
+    if save is None or save.started or save.loop is not loop:
+        save = _store_next_save = _NextSave(loop)
+        writing = _store_last_write
+        if writing is None or writing.done():
+            save.start()
+        else:  # captured once that write is over, so it holds the change of everyone waiting for it
+            writing.add_done_callback(lambda _: loop.call_soon_threadsafe(save.start))
     try:
-        await asyncio.shield(future)
+        await asyncio.shield(save.done)
     except asyncio.CancelledError:
         # A cancelled handler must not abandon a pending SENDING reservation.
-        await asyncio.shield(future)
+        await asyncio.shield(save.done)
         raise
 
 
@@ -7224,6 +7294,11 @@ async def _stop_reply_tasks(_app: web.Application) -> None:
     media_tasks.clear()
     reply_jobs.clear()
     media_jobs.clear()
+    if _store_texts.unchecked:  # the last quick save took old rows on trust: write every row out once
+        try:
+            _persist_store_state()
+        except StoreStateUnavailable:
+            _safe_log("store_final_save_failed", error_code=StoreStateUnavailable.code)
     # Every task that could still use them has stopped: close the kept-alive relay connections.
     from runtime import relay_session
     from runtime.reply.jev_http import close_idle_connections

@@ -19,8 +19,10 @@ from types import SimpleNamespace
 from pathlib import Path
 import re
 import sqlite3
+import time
 from typing import Mapping, Protocol, Sequence, runtime_checkable
 
+from runtime import store_rows
 from runtime.memory.conversation_memory_delivery import (
     CanonicalMemoryDelivery,
     CanonicalMemoryDeliveryError,
@@ -39,6 +41,22 @@ _TERMINAL = frozenset(
         CanonicalMemoryDeliveryStatus.DUPLICATE.value,
     }
 )
+
+
+# With the same saved text and nothing left to deliver, the background loop looks again only this often.
+QUIET_SECONDS = 60
+# What received_user_originals reads of a row; the rest of a chat row is 90% of its size.
+_RECEIPT_FIELDS = ('origin', 'read_only', 'letter_id', 'letter_status', 'channel', 'life_received_at', 'created_at',
+                   'binding_id', 'source_messages', 'content', 'reply_revision')
+
+
+@dataclass(frozen=True)
+class _Work:
+    """What one version of the saved store holds for memory."""
+    deliveries: tuple
+    ignored: int
+    received: tuple
+    restored_dates: Mapping[str, object]
 
 
 class ConversationMemoryOutboxError(RuntimeError):
@@ -121,6 +139,9 @@ class CanonicalMemoryOutbox:
         self.archive_memory = archive_memory
         self._scan_lock = asyncio.Lock()
         self._rejudge = None
+        self._row_work = {}      # row key -> (its saved text, what it holds for memory)
+        self._work = None        # (which saved version, its _Work)
+        self._quiet = None       # (which saved version, result, when) after a scan that left nothing to do
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
@@ -173,15 +194,16 @@ class CanonicalMemoryOutbox:
 
     async def scan_once(self) -> OutboxScanResult:
         async with self._scan_lock:
+            self._quiet = None
             try:
-                payload = self._read_state()  # parsed once for both readers
-                letters = self._read_letters(payload)
-                received = self._read_received_rows(payload)
+                version = store_rows.signature(self.state_path)
+                work = self._read_work(version)
                 terminal_sources = self._terminal_sources()
             except ConversationMemoryOutboxError as exc:
                 return OutboxScanResult("unavailable", error_code=exc.code)
 
-            discovered = delivered = duplicates = pending = ignored = 0
+            received, deliveries, ignored = work.received, work.deliveries, work.ignored
+            discovered = delivered = duplicates = pending = 0
             try:
                 from .received_user_originals import index_received_rows
                 await asyncio.to_thread(index_received_rows, getattr(self.committer, 'memory', None), received,
@@ -189,18 +211,11 @@ class CanonicalMemoryOutbox:
             except Exception:
                 # Canonical delivery remains independent; retry from durable state.
                 pending += 1
-            deliveries = []
-            for row in letters:
-                delivery = _delivery_from_row(row, user_id=self.user_id)
-                if delivery is None:
-                    ignored += 1
-                    continue
-                deliveries.append(delivery)
             # Prioritize fresh originals when an old, already-completed account
             # first builds its local index. Canonical commits retain store order.
             index_original = getattr(self.committer, "index_original", None)
+            indexed = 0
             if callable(index_original):
-                indexed = 0
                 for delivery in sorted(deliveries, key=lambda d: d.occurred_at, reverse=True):
                     indexed += bool(await index_original(delivery))
                     if indexed >= 20:
@@ -241,12 +256,12 @@ class CanonicalMemoryOutbox:
                 }:
                     terminal_sources.add(delivery.source_id)
 
-            await self._index_archive_originals()
+            indexed += await self._index_archive_originals(work.restored_dates)
             refresh = getattr(self.committer, 'refresh_relationship_memory', None)
             if callable(refresh):
                 await refresh(self.user_id)
             status = "degraded" if pending else "available"
-            return OutboxScanResult(
+            result = OutboxScanResult(
                 status,
                 discovered=discovered,
                 delivered=delivered,
@@ -254,6 +269,21 @@ class CanonicalMemoryOutbox:
                 pending=pending,
                 ignored=ignored,
             )
+            if not (pending or delivered or indexed) and not getattr(self.committer, 'delivery_pending', False):
+                self._quiet = (version, result, time.monotonic())
+            return result
+
+    async def poll(self) -> OutboxScanResult:
+        """The background loop's scan. While the saved store is the one the last scan finished with, there is
+        nothing new to find: a long history is not gone through again every few seconds."""
+        quiet = self._quiet
+        if (quiet is not None and time.monotonic() - quiet[2] < QUIET_SECONDS
+                and store_rows.signature(self.state_path) == quiet[0]):
+            refresh = getattr(self.committer, 'refresh_relationship_memory', None)
+            if callable(refresh):
+                await refresh(self.user_id)
+            return quiet[1]
+        return await self.scan_once()
 
     async def rejudge_step(self) -> str:
         """One paced step of the one-time QQ second look (runtime.memory.qq_memory_rejudge)."""
@@ -263,21 +293,26 @@ class CanonicalMemoryOutbox:
             self._rejudge = QqMemoryRejudge(self)
         return await self._rejudge.step()
 
-    async def _index_archive_originals(self):
+    async def _index_archive_originals(self, restored_dates=None) -> int:
+        """Returns how many it indexed: while there are more, the next scan goes on with them."""
         list_legacy = getattr(self.archive_memory, "list_legacy", None)
         index = getattr(self.committer, "index_original", None)
         if not callable(list_legacy) or not callable(index):
-            return
+            return 0
         try:
             rows = await asyncio.to_thread(list_legacy)
         except Exception:
-            return  # Archive failures must not block canonical delivery; retry next scan.
+            return 1  # Archive failures must not block canonical delivery; retry next scan.
         indexed = 0
         deliveries = []
         # Dates the user restored in the mailbox stamp the derived recall index,
         # so a question naming that day finds those letters. Originals stay unchanged.
         from runtime.imports.letter_maintenance import key as maintenance_key
-        restored_dates = self._restored_dates()
+        if restored_dates is None:
+            try:
+                restored_dates = self._read_work(store_rows.signature(self.state_path)).restored_dates
+            except ConversationMemoryOutboxError:
+                restored_dates = {}
         from .archive_dates import estimate_dates
         rows = [row for row in rows if isinstance(row, Mapping)]
         estimates = estimate_dates(rows)
@@ -318,14 +353,7 @@ class CanonicalMemoryOutbox:
             indexed += bool(await index(delivery))
             if indexed >= 20:
                 break
-
-    def _restored_dates(self) -> Mapping[str, object]:
-        try:
-            payload = json.loads(self.state_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError):
-            return {}
-        edits = payload.get("letter_maintenance") if isinstance(payload, Mapping) else None
-        return edits if isinstance(edits, Mapping) else {}
+        return indexed
 
     def health(self) -> dict[str, object]:
         try:
@@ -412,6 +440,43 @@ class CanonicalMemoryOutbox:
             raise ConversationMemoryOutboxError("MEMORY_OUTBOX_STORAGE_UNAVAILABLE") from exc
         return row is not None and bool(row[0])
 
+    def _read_work(self, version) -> _Work:
+        """What the saved store holds for memory, parsing only the rows whose text changed since the last scan."""
+        if version is not None and self._work is not None and self._work[0] == version:
+            return self._work[1]
+        snapshot = store_rows.saved(self.state_path)
+        if snapshot is None:  # not written by this process (its first save is still to come): parse the file once
+            payload = self._read_state()
+            self._row_work = {}
+            work = self._combine([self._rows_work(payload)], payload)
+        else:
+            rows = {}
+            for key, text in snapshot.items():
+                known = self._row_work.get(key)
+                rows[key] = (known if known is not None and known[0] == text
+                             else (text, self._rows_work({key[0]: [json.loads(text)]})))
+            others = {name: json.loads(text) for name, text in snapshot.rest.items()
+                      if name in {'midi_jobs', 'calls', 'letter_maintenance'}}
+            work = self._combine([part for _, part in rows.values()] + [self._rows_work(others)], others)
+            self._row_work = rows
+        self._work = (version, work)
+        return work
+
+    def _rows_work(self, payload):
+        """(what these rows deliver, per group of _memory_groups; the fields their receipts need)."""
+        groups = []
+        for group in self._memory_groups(payload):
+            groups.append([_delivery_from_row(row, user_id=self.user_id) for row in group])
+        return groups, [{name: row[name] for name in _RECEIPT_FIELDS if name in row}
+                        for row in self._read_received_rows(payload)]
+
+    def _combine(self, parts, payload) -> _Work:
+        found = [delivery for group in zip(*(groups for groups, _ in parts)) for rows in group for delivery in rows]
+        deliveries = tuple(delivery for delivery in found if delivery is not None)
+        edits = payload.get('letter_maintenance') if isinstance(payload, Mapping) else None
+        return _Work(deliveries, len(found) - len(deliveries), tuple(row for _, rows in parts for row in rows),
+                     edits if isinstance(edits, Mapping) else {})
+
     def _read_state(self):
         """The parsed letter state file; None when there is none yet."""
         try:
@@ -445,6 +510,10 @@ class CanonicalMemoryOutbox:
     def _read_letters(self, payload=False) -> tuple[Mapping[str, object], ...]:
         if payload is False:
             payload = self._read_state()
+        return tuple(row for group in self._memory_groups(payload) for row in group)
+
+    def _memory_groups(self, payload) -> tuple[tuple[Mapping[str, object], ...], ...]:
+        """The rows memory is made of, by kind; a store's rows keep their order within a kind."""
         if payload is None:
             return ()
         if not isinstance(payload, Mapping):
@@ -479,10 +548,10 @@ class CanonicalMemoryOutbox:
                            for item in piano_memory_rows(row))
         from runtime.personal_chat.cover_chat import memory_rows as cover_memory_rows
         cover_rows = tuple(item for row in chats if isinstance(row, Mapping) for item in cover_memory_rows(row))
-        return (*tuple(row for row in letters if isinstance(row, Mapping)),
-                *tuple(row for row in chats if isinstance(row, Mapping)
-                       and row.get("delivery_status") == "DELIVERED"), *image_rows, *media_rows, *video_rows, *piano_rows,
-                *cover_rows, *call_rows)
+        return (tuple(row for row in letters if isinstance(row, Mapping)),
+                tuple(row for row in chats if isinstance(row, Mapping)
+                      and row.get("delivery_status") == "DELIVERED"), image_rows, media_rows, video_rows, piano_rows,
+                cover_rows, call_rows)
 
     def _terminal_sources(self) -> set[str]:
         try:

@@ -377,6 +377,7 @@ class Collector:
                 self._observed.update(written)  # only once the records are committed
         except (OSError, sqlite3.Error, ValueError, TypeError):
             self.last_error = 'TELEMETRY_WRITE_FAILED'
+            return False
 
     def batch(self, schema=1):
         with self.lock, self._db() as db:
@@ -461,8 +462,14 @@ def configure(collector):
     _collector = collector
 
 
+def observer():
+    """Who watches the saved rows; None when nobody does. It changes when collection is switched on or off."""
+    return (id(_collector), _collector.enabled) if _collector else None
+
+
 def observe_rows(rows):
-    if _collector: _collector.observe(rows)
+    """False when these rows could not be recorded, so the caller offers them again."""
+    return _collector.observe(rows) is not False if _collector else True
 
 
 def emit(stage, status, **fields):

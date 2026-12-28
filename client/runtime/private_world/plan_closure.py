@@ -10,6 +10,8 @@ import asyncio
 import hashlib
 from datetime import datetime, timezone
 
+from runtime import store_rows
+
 MAX_ITEMS = 6
 MAX_ATTEMPTS = 3
 BACKFILL_CALL_LIMIT = 25
@@ -120,7 +122,7 @@ async def settle(server, row, *, port=None) -> bool:
     items = runtime.store.open_deliverables(now).get(source, [])[:MAX_ITEMS]
     if not items:
         row['plan_closure'] = signature  # nothing of hers is open for this reply; nothing to ask
-        server._persist_store_state()
+        await store_rows.save(server)
         return False
     if port is None:
         from runtime.reply.jev_questions import configured_questions
@@ -129,13 +131,13 @@ async def settle(server, row, *, port=None) -> bool:
         return False
     # Count the attempt before the request goes out, as the other extractions do.
     row['plan_closure_attempts'] = row.get('plan_closure_attempts', 0) + 1
-    server._persist_store_state()
+    await store_rows.save(server)
     ids = await judge(port, row, kinds, items)
     closure = f"{source}.closure.{hashlib.sha256(signature.encode()).hexdigest()[:10]}"
     runtime.store.close_delivered(closure, ids, occurred_at=now, delivered=kinds)
     row['plan_closure'] = signature
     row.pop('plan_closure_attempts', None)
-    server._persist_store_state()
+    await store_rows.save(server)
     return True
 
 

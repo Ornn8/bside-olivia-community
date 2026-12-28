@@ -14,6 +14,8 @@ from weakref import WeakValueDictionary
 
 import aiohttp
 
+from runtime import store_rows
+
 log = logging.getLogger(__name__)
 _commit_locks = WeakValueDictionary()
 _DESCRIPTION_ATTEMPTS = 3
@@ -256,7 +258,7 @@ async def _commit_image_memory(server, row):
                 # not restore the budget for an uncertain, potentially paid call.
                 row['image_description_attempts'] = attempts + 1
                 try:
-                    server._persist_store_state()
+                    await store_rows.save(server)
                 except Exception:
                     row['image_description_attempts'] = attempts
                     raise
@@ -282,11 +284,11 @@ async def _commit_image_memory(server, row):
                         row.pop('image_description_retry_at', None)
                     else:
                         row['image_description_retry_at'] = now + min(3600, 60 * 2 ** min(count - 1, 6))
-            server._persist_store_state()
+            await store_rows.save(server)
     evidence = image_evidence(row)
     if not evidence:
         return
-    server._persist_store_state()
+    await store_rows.save(server)
     runtime = getattr(server, 'daily_life_runtime', None)
     if runtime is None:
         row['image_world_status'] = 'PENDING'
@@ -301,7 +303,7 @@ async def _commit_image_memory(server, row):
         except Exception:
             row['image_world_status'] = 'PENDING'
     # The existing memory outbox derives image_memory_rows from this same state.
-    server._persist_store_state()
+    await store_rows.save(server)
 
 
 def _allowed_qq_image_url(url):
@@ -397,7 +399,7 @@ async def understand_incoming(server, event, row):
                 operation_id=str(row['letter_id']) + ':' + identity)
             item['input_id'] = identity
             observations.append(item)
-            server._persist_store_state()
+            await store_rows.save(server)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -436,7 +438,7 @@ async def understand_letter_images(server, row):
     failures = sum(isinstance(result, BaseException) for result in results)
     row['incoming_image_status'] = 'PARTIAL' if failures else 'COMPLETED'
     row['incoming_image_failed'] = failures
-    server._persist_store_state()
+    await store_rows.save(server)
     await commit_image_memory(server, row)
 
 

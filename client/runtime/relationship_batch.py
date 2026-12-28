@@ -46,8 +46,10 @@ class BatchQueue:
         finally:
             db.close()
 
-    def sync(self, rows, now):
-        ids = [r['letter_id'] for r in rows if isinstance(r.get('letter_id'), str)]
+    def sync(self, rows, now, ids=None):
+        """``rows`` may be only those that changed; then ``ids`` names every message still in the store."""
+        if ids is None:
+            ids = [r['letter_id'] for r in rows if isinstance(r.get('letter_id'), str)]
         with self.db() as db:
             deleted = db.execute('DELETE FROM relationship_queue WHERE message_id NOT IN (SELECT value FROM json_each(?))', (json.dumps(ids),))
             if deleted.rowcount:
