@@ -4504,22 +4504,25 @@ _diary_offered_cache: dict[str, object] = {"at": 0.0, "ids": None}
 
 
 async def _diary_offered_models():
-    """The model names the relay offers this account, or None when they cannot be read now. Asked at most every ten
-    minutes, and only when a writer's unusable reply makes the diary look for another writer."""
+    """The model names the relay offers this account, or None when they were never read. Asked at most every ten
+    minutes, and only when a writer's unusable reply makes the diary look for another writer. One failed read is
+    repeated, and an older list is better than none: without a list the day goes back to the writer that just failed."""
     cached = _diary_offered_cache
     if cached["ids"] is not None and time.monotonic() - float(cached["at"]) < 600:
         return cached["ids"]
-    try:
-        from runtime import cloud_events
-        result = await cloud_events.request("GET", "/models")
-    except Exception:
-        return None
-    rows = result.get("data") if isinstance(result, dict) else None
-    if not isinstance(rows, list):
-        return None
-    ids = frozenset(item["id"] for item in rows if isinstance(item, dict) and isinstance(item.get("id"), str))
-    cached.update(at=time.monotonic(), ids=ids)
-    return ids
+    from runtime import cloud_events
+    for _ in range(2):
+        try:
+            result = await cloud_events.request("GET", "/models")
+        except Exception:
+            continue
+        rows = result.get("data") if isinstance(result, dict) else None
+        if isinstance(rows, list):
+            ids = frozenset(item["id"] for item in rows if isinstance(item, dict) and isinstance(item.get("id"), str))
+            cached.update(at=time.monotonic(), ids=ids)
+            return ids
+        break
+    return cached["ids"]
 
 
 def _diary_failure_fields(exc) -> dict[str, object]:
