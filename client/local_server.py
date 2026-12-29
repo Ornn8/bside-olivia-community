@@ -2348,12 +2348,12 @@ def _persist_media_state() -> None:
     _persist_store_state()
 
 
-def _persist_media_state_or_later() -> bool:
+def _persist_media_state_or_later(save=None) -> bool:
     """For a result that is already made: it is shown and kept even while the disk refuses, and the upkeep
     loop saves it. ``_persist_media_state`` raises and belongs before an order. Returns whether it is saved already."""
     global _media_waits_for_save
     try:
-        _persist_media_state()
+        (save or _persist_media_state)()
         return True
     except (OSError, StoreStateUnavailable):
         _media_waits_for_save = True
@@ -8116,9 +8116,10 @@ async def _generate_reply_billed(letter_id, content, *, idempotency_key=None):
     letter["reply_signature"] = getattr(result, "signature", None)
     letter["letter_status"] = "COMPLETED"
     _mark_superseded_failed_retries()
-    _persist_media_state_or_later()  # The letter is written: what he asked for with it is made even on a full disk.
+    # The letter is written: what he asked for with it is made even on a full disk.
+    _persist_media_state_or_later(_persist_store_state)
     private_world_committed = _commit_private_world_letter(letter)
-    _persist_media_state_or_later()
+    _persist_media_state_or_later(_persist_store_state)
     if private_world_committed:
         _schedule_private_world_candidate(letter, content, result.text)
     _schedule_daily_life_exchange(letter)
