@@ -503,7 +503,11 @@ async def _save_started(server, row):
     if row.get('image_receipt_required'):
         await store_rows.or_later(store_rows.save, server)
     else:
-        await store_rows.save(server)
+        try:
+            await store_rows.save(server)
+        except BaseException:
+            server._media_waits_for_save = True  # A letter's photo is started again once there is room.
+            raise
 
 
 async def _prepare_once(server, row, content, text, *, channel='letter', on_ready=None):

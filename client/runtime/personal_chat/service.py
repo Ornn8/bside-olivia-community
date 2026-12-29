@@ -330,7 +330,7 @@ class PersonalChatService:
         if gap > 300 or before is not None and after is not None and (after - before).total_seconds() > 300:
             row.update(delivery_status='SKIPPED', letter_status='SKIPPED',
                        error_code='PERSONAL_CHAT_STALE_REPLY', skip_reason='STALE_REPLY')
-            await persist_state(self.persist)
+            await or_later(self.persist)
             return self._stored_event(latest, event.channel, event.account_id, event.owner_id)
         try:
             merged = self._combine_rows(event, [row, *pending])
@@ -339,12 +339,12 @@ class PersonalChatService:
             # next input can still see the unanswered original through context.
             row.update(delivery_status='FAILED', letter_status='FAILED', generation_attempts=2,
                        error_code='PERSONAL_CHAT_INPUT_BATCH_TOO_LARGE')
-            await persist_state(self.persist)
+            await or_later(self.persist)
             raise RuntimeError('PERSONAL_CHAT_INPUT_BATCH_TOO_LARGE') from None
         row.update(delivery_status='RECEIVED', letter_status='PROCESSING', generation_attempts=0,
                    input_revision=row.get('input_revision', 0) + 1)
         row.pop('error_code', None)
-        await persist_state(self.persist)
+        await or_later(self.persist)
         return merged
 
     async def _generate(self, event, row, send):
@@ -626,7 +626,14 @@ class PersonalChatService:
                 row.pop('decision_dropped_controls', None)
                 row.update(delivery_status="GENERATING", letter_status="PROCESSING",
                            generation_run_id=self.run_id, generation_attempt_id=uuid.uuid4().hex)
-                await persist_state(self.persist)
+                try:
+                    await persist_state(self.persist)
+                except BaseException:
+                    if not proactive:  # Nothing is written yet: his message stays in line.
+                        row.update(delivery_status='RECEIVED', generation_attempts=row['generation_attempts'] - 1)
+                    raise
+                # From here on she is writing. A save that fails must not throw her words away, have them written
+                # twice or keep them from him: they go out, and the upkeep loop saves the row.
                 try:
                     row['voice_available'] = callable(getattr(send, 'audio', None))
                     row['image_available'] = callable(self.photo) and callable(getattr(send, 'image', None))
@@ -634,7 +641,7 @@ class PersonalChatService:
                         if outdated():
                             row.update(delivery_status='SKIPPED', letter_status='SKIPPED',
                                        error_code='PERSONAL_CHAT_USER_PRIORITY', skip_reason='USER_PRIORITY')
-                            await persist_state(self.persist)
+                            await or_later(self.persist)
                             return
                         task = asyncio.create_task(self._generate(event, row, send))
                         if not priority:  # a new message from him cancels only her own initiative
@@ -646,7 +653,7 @@ class PersonalChatService:
                                 raise
                             row.update(delivery_status='SKIPPED', letter_status='SKIPPED',
                                        error_code='PERSONAL_CHAT_USER_PRIORITY', skip_reason='USER_PRIORITY')
-                            await persist_state(self.persist)
+                            await or_later(self.persist)
                             return
                         finally:
                             self.proactive_generation = None
@@ -664,23 +671,23 @@ class PersonalChatService:
                                 or row.get('companion_timing') == 'no_reply' and reason == 'USER_REQUESTED_NO_REPLY')
                             if text is None and authorized_quiet:
                                 row.update(delivery_status='SKIPPED', letter_status='SKIPPED', skip_reason=reason)
-                                await persist_state(self.persist)
+                                await or_later(self.persist)
                                 return
                             if text is None and row.get('skip_reason') == 'DUPLICATE_CONTENT':
                                 # Her draft said again, word for word, what she had just sent: it is not sent twice.
                                 row.update(delivery_status='SKIPPED', letter_status='SKIPPED',
                                            error_code='PERSONAL_CHAT_DUPLICATE_CONTENT')
-                                await persist_state(self.persist)
+                                await or_later(self.persist)
                                 return
                     if proactive and text.strip() == '[[skip]]':
                         row.update(delivery_status='SKIPPED', letter_status='SKIPPED', skip_reason='PROACTIVE_NO_REPLY')
-                        await persist_state(self.persist)
+                        await or_later(self.persist)
                         return
                     if not isinstance(text, str) or not text.strip() or len(text) > 10000:
                         raise ValueError("PERSONAL_CHAT_REPLY_INVALID")
                     row.update(reply_text=text, delivery_status="GENERATED")
                     rebind_expression_context(row)
-                    await persist_state(self.persist)
+                    await or_later(self.persist)
                 except BaseException as exc:
                     if isinstance(exc, asyncio.CancelledError):
                         code = 'PERSONAL_CHAT_GENERATION_INTERRUPTED'
@@ -709,7 +716,7 @@ class PersonalChatService:
                         if type(retryable) is bool:
                             receipt['retryable'] = retryable
                         row['generation_failures'] = [*row.get('generation_failures', []), receipt][-2:]
-                    await persist_state(self.persist)
+                    await or_later(self.persist)
                     raise
             if callable(getattr(send, 'is_available', None)) and not send.is_available():
                 raise RuntimeError('PERSONAL_CHAT_CHANNEL_DISCONNECTED')
@@ -725,7 +732,7 @@ class PersonalChatService:
                 # Release the conversation lock while the existing media worker
                 # generates the picture. No placeholder or scene draft is sent.
                 row.update(delivery_status='MEDIA_PENDING', letter_status='PROCESSING')
-                await persist_state(self.persist)
+                await or_later(self.persist)
                 self._schedule_photo(row, send)
                 return
             # Keep the stored canonical text identical to the displayed IM text.
@@ -736,7 +743,7 @@ class PersonalChatService:
                 if outdated():
                     row.update(delivery_status='SKIPPED', letter_status='SKIPPED',
                                error_code='PERSONAL_CHAT_USER_PRIORITY', skip_reason='USER_PRIORITY')
-                    await persist_state(self.persist)
+                    await or_later(self.persist)
                     return
                 normalized = lambda value: re.sub(r'[\s。.]', '', value)
                 cutoff = datetime.now(timezone.utc).timestamp() - 86400
@@ -746,7 +753,7 @@ class PersonalChatService:
                        for old in self.rows):
                     row.update(delivery_status='SKIPPED', letter_status='SKIPPED',
                                error_code='PERSONAL_CHAT_DUPLICATE_CONTENT', skip_reason='DUPLICATE_CONTENT')
-                    await persist_state(self.persist)
+                    await or_later(self.persist)
                     return
             audio = row.get('prepared_audio')
             if audio and callable(getattr(send, 'prepare_audio', None)):
@@ -769,14 +776,14 @@ class PersonalChatService:
                 if not file_speech and not row.get('piano_input') and not text_fallback and (row.get('companion_decision') is not None and row.get('companion_delivery') == 'audio_speech'
                         or row.get('proactive_decision', {}).get('decision', {}).get('medium') == 'audio_speech'):
                     row.update(delivery_status='FAILED', letter_status='FAILED', error_code='JEV_PLAN_UNSUPPORTED')
-                    await persist_state(self.persist)
+                    await or_later(self.persist)
                     raise RuntimeError('JEV_PLAN_UNSUPPORTED')
                 if (unprompted(row) and row.get('requested_format') == 'voice'
                         and 'text' not in proactive_config.media('qq')):
                     # Her own contact is a voice message or nothing: never the text of a lost voice.
                     row.update(delivery_status='SKIPPED', letter_status='SKIPPED', skip_reason='PROACTIVE_NO_REPLY',
                                proactive_skip='PERSONAL_CHAT_PROACTIVE_SKIP_VOICE_ONLY')
-                    await persist_state(self.persist)
+                    await or_later(self.persist)
                     return
                 previous_text = row['reply_text']
                 row['reply_text'] = text
@@ -789,24 +796,24 @@ class PersonalChatService:
                 elif outdated():
                     row.update(delivery_status='SKIPPED', letter_status='SKIPPED',
                                error_code='PERSONAL_CHAT_USER_PRIORITY', skip_reason='USER_PRIORITY')
-                    await persist_state(self.persist)
+                    await or_later(self.persist)
                     return
                 if proactive and callable(proactive_eligible) and not proactive_eligible():
                     row.update(delivery_status='SKIPPED', letter_status='SKIPPED',
                                error_code='PERSONAL_CHAT_CONTACT_SUPERSEDED', skip_reason='CONTACT_SUPERSEDED')
-                    await persist_state(self.persist)
+                    await or_later(self.persist)
                     return
                 row["delivery_status"] = "SENDING"
                 row['send_attempt_id'] = row.get('generation_attempt_id')
                 row['send_input_revision'] = row.get('input_revision', 0)
-                await persist_state(self.persist)
+                await or_later(self.persist)
             if proactive and (outdated()
                               or callable(proactive_eligible) and not proactive_eligible()):
                 row.update(delivery_status='SKIPPED', letter_status='SKIPPED',
                            error_code=('PERSONAL_CHAT_USER_PRIORITY' if outdated()
                                        else 'PERSONAL_CHAT_CONTACT_SUPERSEDED'),
                            skip_reason=('USER_PRIORITY' if outdated() else 'CONTACT_SUPERSEDED'))
-                await persist_state(self.persist)
+                await or_later(self.persist)
                 return
             await self._poke_first(row, send)
             receipt = None
@@ -822,7 +829,7 @@ class PersonalChatService:
             except BaseException:
                 self._stop_typing(event)
                 row["error_code"] = "PERSONAL_CHAT_DELIVERY_UNKNOWN"
-                await persist_state(self.persist)
+                await or_later(self.persist)
                 raise
             self._stop_typing(event)
             classifier = getattr(send, 'delivery_confirmation', None)
@@ -835,7 +842,7 @@ class PersonalChatService:
                     row.update(delivery_status='DELIVERY_UNCONFIRMED',
                                letter_status='PROCESSING',
                                error_code='PERSONAL_CHAT_DELIVERY_UNCONFIRMED')
-                    await persist_state(self.persist)
+                    await or_later(self.persist)
                     return
             import hashlib
             row['delivery_receipt'] = dict(
@@ -851,9 +858,9 @@ class PersonalChatService:
             row["private_world_reply_sha256"] = hashlib.sha256(row["reply_text"].encode()).hexdigest()
             row["private_world_semantic_key"] = "canonical." + hashlib.sha256(event.exchange_id.encode()).hexdigest()
             row.pop("error_code", None)
-            await persist_state(self.persist)
+            await or_later(self.persist)
             if event.channel == 'qq' and await self._after_delivery(row, event, send):
-                await persist_state(self.persist)
+                await or_later(self.persist)
             if (row.get('proactive_decision') is None
                     and row.get('sticker_id') and not unprompted(row) and callable(getattr(send, 'image', None))):
                 from pathlib import Path
@@ -863,18 +870,18 @@ class PersonalChatService:
                     row['sticker_delivery_status'] = 'LOCKED'
                 else:
                     row['sticker_delivery_status'] = 'DOWNLOADING'
-                    await persist_state(self.persist)
+                    await or_later(self.persist)
                     try:
                         from runtime.letter_stickers.selection import asset_filename
                         path = (await self.sticker_asset(row['sticker_id']) if self.sticker_asset else
                                 Path(__file__).resolve().parents[1] / 'letter_stickers' / asset_filename(row['sticker_id']))
                         row['sticker_delivery_status'] = 'SENDING'
-                        await persist_state(self.persist)
+                        await or_later(self.persist)
                         await send.image(path)
                         row['sticker_delivery_status'] = 'DELIVERED'
                     except Exception:
                         row['sticker_delivery_status'] = ('FAILED' if row['sticker_delivery_status']=='DOWNLOADING' else 'UNKNOWN')
-                await persist_state(self.persist)
+                await or_later(self.persist)
             self._schedule_photo(row, send)
             from runtime.image_reply import is_companion_image
             # Only a photo the user asked for gets a failure notice; a casual

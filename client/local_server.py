@@ -1547,6 +1547,10 @@ def _load_store_state(waits: Sequence[float] = ()) -> None:
             _store_state_error_code = StoreStateUnavailable.code
             return
     _store_state_error_code = None
+    global _store_file_read
+    _store_file_read = not recovered_from_backup
+    if _store_file_read:  # Before the first save: on a full disk this is the room it needs.
+        _clear_store_leftovers(root)
     needs_persist = False
     for name in ("letters", "legacy_letters", "midi_jobs", "personal_chats", "calls"):
         value = loaded.get(name)
@@ -1622,6 +1626,7 @@ _store_backup_at = 0.0
 
 _STORE_LEFTOVER = _re.compile(r"\.state\.json(?:\.bak)?\.[a-z0-9_]{8}\.tmp")
 _STORE_LEFTOVER_SECONDS = 10
+_store_file_read = False  # state.json itself was read. Until then a left copy may be the only one there is.
 
 
 def _clear_store_leftovers(root):
@@ -1731,7 +1736,8 @@ async def _store_upkeep_loop(interval=60.0):
         root = _state_root()
         if root is None:
             continue
-        if not cleared:  # Once more after the start: a program restarted right after it was killed left a fresh one.
+        if not cleared and _store_file_read:
+            # Once more after the start: a program restarted right after it was killed left a fresh one.
             cleared = True
             await asyncio.wrap_future(_store_writer.submit(_clear_store_leftovers, root))
         try:
@@ -2322,7 +2328,6 @@ async def _migrate_official_history(
     )
 # A file-only Mem0 profile owns the same canonical state root on restart; load
 # only after the validated conversation adapter has selected that root.
-_clear_store_leftovers(_state_root())  # First: on a full disk this is the room the next save needs.
 _load_store_state(waits=(0.1, 0.2, 0.4, 0.8, 1.5))
 emotion_triage = LetterEmotionTriage(letters_adapter.gateway)
 media_semaphore = asyncio.Semaphore(1)
@@ -2363,9 +2368,12 @@ def _resume_media_after_save() -> None:
         return
     _media_waits_for_save = False
     _schedule_pending_media_jobs()
+    from runtime.image_reply import schedule as schedule_image
     for letter in store.letters:
         if letter.get('media_world_status') == 'PENDING':
             _sync_media_delivery_world(letter)
+        if letter.get('letter_status') == 'COMPLETED' and letter.get('image_status') == 'PLANNING':
+            schedule_image(sys.modules[__name__], letter)
 
 
 async def _voice_plan_for_letter(
@@ -8108,9 +8116,9 @@ async def _generate_reply_billed(letter_id, content, *, idempotency_key=None):
     letter["reply_signature"] = getattr(result, "signature", None)
     letter["letter_status"] = "COMPLETED"
     _mark_superseded_failed_retries()
-    _persist_store_state()
+    _persist_media_state_or_later()  # The letter is written: what he asked for with it is made even on a full disk.
     private_world_committed = _commit_private_world_letter(letter)
-    _persist_store_state()
+    _persist_media_state_or_later()
     if private_world_committed:
         _schedule_private_world_candidate(letter, content, result.text)
     _schedule_daily_life_exchange(letter)

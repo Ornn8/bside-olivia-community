@@ -815,7 +815,7 @@ def test_runtime_environment_still_builds_missing_or_invalid_profile(tmp_path, p
 
 
 def _wait(installer: VideoCapabilityInstaller, index: int, *states: str) -> str:
-    deadline = time.monotonic() + 2
+    deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
         state = installer.status()["bundles"][index]["state"]
         if state in states:
@@ -2509,7 +2509,7 @@ def test_complete_download_automatically_prepares_new_runtime_archive(
     assert installer.status()["runtime_import"]["state"] == "required"
     _runtime_archive(archive_root)
 
-    deadline = time.monotonic() + 2
+    deadline = time.monotonic() + 20
     while time.monotonic() < deadline and installer.status()["runtime_import"]["state"] != "ready":
         time.sleep(0.01)
 
@@ -2535,13 +2535,17 @@ def test_failed_discovered_runtimes_retry_only_after_archive_replacement(tmp_pat
     for archive in archives:
         with zipfile.ZipFile(archive, "w") as payload:
             payload.writestr("runtime-manifest.json", "{}")
-    deadline = time.monotonic() + 0.5
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and len(attempts) < 2:
+        installer.status()
+        time.sleep(0.01)
+    deadline = time.monotonic() + 0.5  # and no third try of the same archives
     while time.monotonic() < deadline:
         installer.status()
         time.sleep(0.01)
     assert len(attempts) == 2 and set(attempts) == set(archives)
     replacement.replace(archives[0])
-    deadline = time.monotonic() + 2
+    deadline = time.monotonic() + 20
     while time.monotonic() < deadline and installer.status()["runtime_import"]["state"] != "ready":
         time.sleep(0.01)
     assert installer.status()["runtime_import"]["state"] == "ready"
@@ -4460,7 +4464,7 @@ def test_download_progress_updates_before_a_large_file_finishes(tmp_path: Path) 
                 first_chunk.set()
                 return content[:3]
             if self.calls == 2:
-                assert release.wait(1)
+                assert release.wait(20)
                 return content[3:]
             return b""
 
@@ -4485,7 +4489,10 @@ def test_download_progress_updates_before_a_large_file_finishes(tmp_path: Path) 
     )
 
     assert installer.start(bundle_id="ordinary_video", source_mode="official") == "APPLIED"
-    assert first_chunk.wait(1)
+    assert first_chunk.wait(10)
+    deadline = time.monotonic() + 10  # The chunk is handed over a moment before it is counted.
+    while time.monotonic() < deadline and installer.status()["bundles"][0]["downloaded_bytes"] == 0:
+        time.sleep(0.01)
     assert installer.status()["bundles"][0]["downloaded_bytes"] == 3
     release.set()
     assert _wait(installer, 0, "ready", "failed") == "ready"

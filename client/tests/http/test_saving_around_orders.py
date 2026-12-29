@@ -500,6 +500,80 @@ def test_media_that_is_made_is_shown_while_nothing_can_be_saved(server, media, m
     assert told and all(told)                                             # her world hears of it once it is saved
 
 
+def test_a_photo_of_a_letter_that_could_not_be_started_is_started_once_there_is_room(server, monkeypatch):
+    """Only the first save of the photo itself fails."""
+    letter = {**finished_letter('text_letter', False), 'media_status': 'NOT_REQUESTED',
+              'image_reply_settings': {'enabled': True, 'resolution': '1K'}}
+    server.store.letters[:] = [letter]
+    original, full, photos = server._atomic_write_store_file, [True], []
+
+    def disk(path, data):
+        if full[0]:
+            raise StoreStateUnavailable(StoreStateUnavailable.code)
+        original(path, data)
+
+    async def order(server, row, content, text, **kwargs):
+        row['image_status'] = 'PLANNING'
+        await image_reply._save_started(server, row)
+        photos.append(row['letter_id'])
+        row['image_status'] = 'COMPLETED'
+    monkeypatch.setattr(server, '_media_waits_for_save', False)
+    monkeypatch.setattr(server, '_atomic_write_store_file', disk)
+    monkeypatch.setattr(image_reply, 'secondary_photo_allowed', lambda row: True)
+    monkeypatch.setattr(image_reply, '_prepare_once', order)
+
+    async def scenario():
+        image_reply.schedule(server, letter)
+        await asyncio.sleep(.1)
+        assert photos == []
+        full[0] = False
+        task = asyncio.create_task(server._store_upkeep_loop(.05))
+        await asyncio.sleep(.5)
+        task.cancel()
+    asyncio.run(scenario())
+    assert photos == ['finished']
+
+
+def test_a_letter_written_while_the_disk_filled_gets_its_voice_and_photo_once_there_is_room(server, media, monkeypatch):
+    from reply_pipeline import PipelineResult, ReplyState
+    letter = {**finished_letter('voice_reply', False), 'letter_status': 'PENDING', 'reply_text': '',
+              'image_reply_settings': {'enabled': True, 'resolution': '1K'}, 'reply_routes': {'voice_reply': True},
+              'route_preflight': managed('voice_reply', ('explicit_voice_reply_request',)).to_dict()}
+    server.store.letters[:] = [letter]
+    original, full, photos = server._atomic_write_store_file, [False], []
+
+    def disk(path, data):
+        if full[0]:
+            raise StoreStateUnavailable(StoreStateUnavailable.code)
+        original(path, data)
+
+    async def write(*args, **kwargs):
+        full[0] = True                                                    # while she writes
+        return PipelineResult('finished', ReplyState.COMPLETED, text='好，我慢慢念给你听。')
+
+    async def order(server, row, content, text, **kwargs):                # the first save of a photo, then its order
+        row['image_status'] = 'PLANNING'
+        await image_reply._save_started(server, row)
+        photos.append(row['letter_id'])
+        row['image_status'] = 'COMPLETED'
+    monkeypatch.setattr(server, '_atomic_write_store_file', disk)
+    monkeypatch.setattr(server, '_run_reply_pipeline_for_letter', write)
+    monkeypatch.setattr(image_reply, 'secondary_photo_allowed', lambda row: True)
+    monkeypatch.setattr(image_reply, '_prepare_once', order)
+
+    async def scenario():
+        assert await server.generate_reply('finished', letter['content']) is True
+        await asyncio.sleep(.2)
+        assert letter['letter_status'] == 'COMPLETED' and letter['reply_text'] and media == photos == []
+        full[0] = False
+        task = asyncio.create_task(server._store_upkeep_loop(.05))
+        await asyncio.sleep(1)
+        task.cancel()
+    asyncio.run(scenario())
+    assert media == ['voice'] and photos == ['finished']                  # each made once, without a restart
+    assert letter['media_status'] == letter['image_status'] == 'COMPLETED'
+
+
 @pytest.mark.parametrize('before_the_order', [True, False])
 def test_the_photo_of_a_letter_on_a_full_disk(tmp_path, monkeypatch, before_the_order):
     async def scenario():
@@ -631,15 +705,26 @@ def test_a_missed_call_is_missed_and_a_finished_one_is_reported_again():
 
 # --- messages that come while nothing can be saved ----------------------------------------------------------------
 
-def test_messages_that_come_one_after_another_on_a_full_disk_are_all_answered_when_there_is_room(tmp_path, monkeypatch):
+@pytest.fixture
+def qq(tmp_path, monkeypatch):
+    """A real QQ connection and a synthetic writer. ``say`` sends messages, ``run`` plays a scenario against it."""
     from aiohttp import web
     from aiohttp.test_utils import TestServer
     from tests.http.test_qq_durable_intake import TOKEN, acknowledge, event, login
     import local_server
-    disk, asked, logs, connections, replies = Disk(full=True), [], [], [], []
+    chat = SimpleNamespace(disk=Disk(), asked=[], replies=[], logs=[], connections=[], pauses=[.05] * 1000, wrote=None)
+    chat.server = SimpleNamespace(
+        store=local_server.Store(), _state_root=lambda: tmp_path, _require_store_state_available=lambda: None,
+        _persist_store_state=lambda: chat.disk.save(), _safe_log=lambda name, **fields: chat.logs.append(name))
+    chat.rows = chat.server.store.personal_chats
 
     async def generate(server, message, row):
-        asked.append(message.text)
+        from runtime.personal_chat.service import TURN_IS_CURRENT
+        if not TURN_IS_CURRENT.get()():
+            return None                                                   # as the pipeline does, before any model call
+        chat.asked.append(message.text)
+        if chat.wrote:
+            chat.wrote()
         return '都看到啦'
 
     async def commit(server, row):
@@ -647,50 +732,121 @@ def test_messages_that_come_one_after_another_on_a_full_disk_are_all_answered_wh
     monkeypatch.setattr(backend, 'generate', generate)
     monkeypatch.setattr(backend, 'commit', commit)
     monkeypatch.setattr(backend, 'selected_channels', lambda server: {'qq'})
-    monkeypatch.setattr(backend, '_UNSAVED_RETRY_SECONDS', .05, raising=False)
+    monkeypatch.setattr(backend, '_unsaved_pauses', lambda: iter(chat.pauses), raising=False)
     monkeypatch.setenv('OLIVIA_PERSONAL_QQ_TOKEN', TOKEN)
 
-    async def scenario():
-        answered = asyncio.Event()
+    def run(scenario):
+        async def play():
+            finished = asyncio.get_running_loop().create_future()
 
-        async def socket(request):
-            ws = web.WebSocketResponse()
-            await ws.prepare(request)
-            connections.append(1)
-            await login(ws)
-            if len(connections) == 1:
-                for number in (1, 2, 3):
-                    await ws.send_json(event(number, f'第{number}句'))
-                    await asyncio.sleep(.05)
-                await asyncio.sleep(.3)
-                disk.full = False
-            replies.append(await acknowledge(ws))
-            answered.set()
-            async for _ in ws:
-                pass
-            return ws
-        onebot = web.Application()
-        onebot.router.add_get('/', socket)
-        async with TestServer(onebot) as transport:
-            config = tmp_path / 'channels.json'
-            url = str(transport.make_url('/')).replace('http', 'ws', 1).replace('localhost', '127.0.0.1')
-            config.write_text(json.dumps({'qq': {'url': url, 'account': '100', 'owner': '200'}}))
-            monkeypatch.setenv('OLIVIA_PERSONAL_CHAT_CONFIG', str(config))
-            server = SimpleNamespace(store=local_server.Store(), _state_root=lambda: tmp_path,
-                                     _require_store_state_available=lambda: None, _persist_store_state=disk.save,
-                                     _safe_log=lambda name, **fields: logs.append(name))
-            app = web.Application()
-            backend.install_personal_chat(app, server)
-            runner = web.AppRunner(app)
-            await runner.setup()
-            try:
-                await asyncio.wait_for(answered.wait(), 15)
-            finally:
-                await runner.cleanup()
-            assert [key for row in server.store.personal_chats for key in row['source_messages']][:3] == ['1', '2', '3']
-    asyncio.run(scenario())
-    assert len(connections) == 1 and asked == ['第1句\n第2句\n第3句'] and len(replies) == 1
-    assert 'personal_chat_intake_unsaved' in logs
+            async def socket(request):
+                ws = web.WebSocketResponse()
+                await ws.prepare(request)
+                chat.connections.append(1)
+                await login(ws)
+
+                async def say(number, text, sent_at=None):
+                    await ws.send_json({**event(number, text), **({'time': sent_at} if sent_at else {})})
+
+                async def answered():
+                    chat.replies.append(await acknowledge(ws))
+                try:
+                    if len(chat.connections) == 1:
+                        await scenario(say, answered)
+                        finished.set_result(None)
+                    async for _ in ws:
+                        pass
+                except BaseException as exc:
+                    if not finished.done():
+                        finished.set_exception(exc)
+                    raise
+                return ws
+            onebot = web.Application()
+            onebot.router.add_get('/', socket)
+            async with TestServer(onebot) as transport:
+                config = tmp_path / 'channels.json'
+                url = str(transport.make_url('/')).replace('http', 'ws', 1).replace('localhost', '127.0.0.1')
+                config.write_text(json.dumps({'qq': {'url': url, 'account': '100', 'owner': '200'}}))
+                monkeypatch.setenv('OLIVIA_PERSONAL_CHAT_CONFIG', str(config))
+                app = web.Application()
+                backend.install_personal_chat(app, chat.server)
+                runner = web.AppRunner(app)
+                await runner.setup()
+                try:
+                    await asyncio.wait_for(asyncio.shield(finished), 30)
+                    await asyncio.sleep(.2)                               # nothing more may be written or sent
+                finally:
+                    await runner.cleanup()
+        asyncio.run(play())
+    chat.run = run
+    return chat
+
+
+@pytest.mark.parametrize('seconds_apart', [None, 5, 14])
+def test_messages_that_come_on_a_full_disk_are_all_answered_when_there_is_room(qq, seconds_apart):
+    import time
+    qq.disk.full = True
+    start = int(time.time()) - 60
+
+    async def scenario(say, answered):
+        for number in (1, 2, 3):
+            await say(number, f'第{number}句', start + number * seconds_apart if seconds_apart else None)
+            await asyncio.sleep(.05)
+        await asyncio.sleep(3)                                            # past the window in which messages are merged
+        assert qq.asked == []
+        qq.disk.full = False
+        await answered()
+    qq.run(scenario)
+    assert len(qq.connections) == 1 and len(qq.replies) == 1
+    assert qq.asked == ['第1句\n第2句\n第3句']                            # one answer to all of them, written once
+    assert [key for row in qq.rows for key in row['source_messages']][:3] == ['1', '2', '3']
+    assert not any(row.get('skip_reason') == 'STALE_REPLY' for row in qq.rows)
+    assert 'personal_chat_intake_unsaved' in qq.logs
+
+
+def test_a_waiting_message_is_answered_as_soon_as_a_new_one_can_be_saved(qq):
+    qq.disk.full, qq.pauses = True, [3600]
+
+    async def scenario(say, answered):
+        await say(1, '在吗')
+        await asyncio.sleep(3)
+        qq.disk.full = False
+        await say(2, '硬盘清好了')
+        await answered()
+    qq.run(scenario)
+    assert qq.asked == ['在吗\n硬盘清好了'] and len(qq.replies) == 1
+
+
+def test_a_full_disk_is_asked_less_and_less_often():
+    from itertools import islice
+    assert list(islice(backend._unsaved_pauses(), 8)) == [10, 20, 40, 80, 160, 300, 300, 300]
+
+
+def test_a_message_whose_answer_could_not_be_started_is_answered_later(qq):
+    """The message was saved, the start of the answer was not."""
+    qq.disk.fills = lambda: any(row['delivery_status'] == 'GENERATING' for row in qq.rows)
+
+    async def scenario(say, answered):
+        await say(1, '在吗')
+        await asyncio.sleep(3)
+        assert qq.asked == [] and qq.rows[0]['delivery_status'] == 'RECEIVED'
+        qq.disk.fills = None
+        await answered()
+    qq.run(scenario)
+    assert qq.asked == ['在吗'] and len(qq.replies) == 1 and qq.rows[0]['generation_attempts'] == 1
+
+
+@pytest.mark.parametrize('from_status', ['GENERATED', 'SENDING', 'DELIVERED'])
+def test_an_answer_that_is_written_is_sent_once_on_a_full_disk(qq, from_status):
+    """Whichever of the saves after the writing is the first to fail."""
+    later = ['GENERATED', 'SENDING', 'DELIVERED']
+    qq.disk.fills = lambda: bool(qq.asked) and qq.rows[0]['delivery_status'] in later[later.index(from_status):]
+
+    async def scenario(say, answered):
+        await say(1, '在吗')
+        await answered()
+    qq.run(scenario)
+    assert qq.asked == ['在吗'] and len(qq.replies) == 1 and qq.rows[0]['delivery_status'] == 'DELIVERED'
 
 
 # --- what a killed program leaves behind --------------------------------------------------------------------------
@@ -717,11 +873,15 @@ def test_half_written_copies_of_the_store_are_removed_at_the_start(server, tmp_p
     server._clear_store_leftovers(tmp_path / 'not there')
 
 
-def test_a_copy_that_is_open_or_left_a_moment_ago_goes_a_minute_after_the_start(server, tmp_path, monkeypatch):
+def test_a_copy_that_is_open_or_left_a_moment_ago_goes_a_minute_after_the_start(server, tmp_path):
+    import os
     import sys
     server.store.settings['kept'] = 1
     server._persist_store_state()
-    left = aged(tmp_path / '.state.json.a1b2c3d4.tmp', 60)
+    left = aged(tmp_path / '.state.json.a1b2c3d4.tmp', 0)
+    server._load_store_state()
+    assert left.is_file()
+    os.utime(left, (1, 1))
     if sys.platform == 'win32':
         with left.open('rb+'):
             server._clear_store_leftovers(tmp_path)
@@ -730,6 +890,37 @@ def test_a_copy_that_is_open_or_left_a_moment_ago_goes_a_minute_after_the_start(
     assert not left.exists() and read(tmp_path / 'state.json')['settings'] == {'kept': 1}
 
 
-def test_the_program_clears_them_before_it_reads_the_store():
-    source = Path(__file__).resolve().parents[2].joinpath('local_server.py').read_text(encoding='utf-8')
-    assert source.index('\n_clear_store_leftovers(_state_root())') < source.index('\n_load_store_state(waits=')
+@pytest.mark.parametrize('backup', [None, b'{broken'])
+def test_a_left_copy_stays_while_the_store_itself_cannot_be_read(server, tmp_path, monkeypatch, backup):
+    """It may be the only whole copy there is."""
+    (tmp_path / 'state.json').write_bytes(b'{broken')
+    if backup:
+        (tmp_path / 'state.json.bak').write_bytes(backup)
+    left = aged(tmp_path / '.state.json.a1b2c3d4.tmp', 60)
+    monkeypatch.setattr(server, '_store_file_read', False, raising=False)
+    server._load_store_state()
+    upkeep(server)
+    assert left.read_bytes() == b'half a store'
+
+
+def test_a_left_copy_stays_when_the_older_backup_was_read(server, tmp_path):
+    server.store.settings['kept'] = 1
+    server._persist_store_state()
+    (tmp_path / 'state.json').write_bytes(b'{broken')
+    left = aged(tmp_path / '.state.json.a1b2c3d4.tmp', 60)
+    server._load_store_state()
+    assert server.store.settings == {'kept': 1} and left.is_file()
+
+
+def test_a_left_copy_goes_before_the_first_save_once_the_store_is_read(server, tmp_path, monkeypatch):
+    server.store.settings['kept'] = 1
+    server.store.letters[:] = [{'letter_id': 'cut-off', 'content': '写给你', 'letter_status': 'PROCESSING'}]
+    server._persist_store_state()
+    left, original, seen = aged(tmp_path / '.state.json.a1b2c3d4.tmp', 60), server._atomic_write_store_file, []
+
+    def write(path, data):
+        seen.append(left.exists())
+        original(path, data)
+    monkeypatch.setattr(server, '_atomic_write_store_file', write)
+    server._load_store_state()                                            # it saves the letter as interrupted
+    assert seen and not any(seen) and server.store.settings == {'kept': 1}

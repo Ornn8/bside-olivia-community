@@ -368,7 +368,14 @@ def _publish_status(server, runtime):
 
 
 _UNSAVED = 'STORE_STATE_UNAVAILABLE'  # local_server.StoreStateUnavailable: the store could not be written
-_UNSAVED_RETRY_SECONDS = 10
+
+
+def _unsaved_pauses():
+    """Seconds between two tries to save a message on a full disk; every try writes the whole store."""
+    pause = 10
+    while True:
+        yield pause
+        pause = min(pause * 2, 300)
 
 
 async def persist_chat(server):
@@ -1736,6 +1743,36 @@ def install_personal_chat(app, server):
                     return True
                 return False
 
+            room = asyncio.Event()  # A message was saved: the disk takes writes again.
+
+            def in_line(event):
+                """This message still gets its answer."""
+                keys = dict(event.sources).keys()
+                return any(row.get('binding_id') == event.binding_id and row.get('source_messages', {}).keys() & keys
+                           and (row.get('delivery_status') in {'RECEIVED', 'GENERATED'}
+                                or row.get('delivery_status') == 'FAILED' and row.get('generation_attempts', 0) < 2
+                                and row.get('generation_retryable') is not False)
+                           for row in server.store.personal_chats)
+
+            async def answer(event, send):
+                """A message that cannot be saved is not answered yet and keeps its place until it can be: lined up again
+                behind the later ones it would be passed over as an old message."""
+                for pause in _unsaved_pauses():
+                    try:
+                        return await service.handle(event, send)
+                    except (OSError, RuntimeError) as exc:
+                        if getattr(exc, 'code', None) != _UNSAVED or not in_line(event):
+                            raise
+                        runtime['errors'][event.channel] = _failure_code(exc)
+                    _publish_status(server, runtime)
+                    room.clear()
+                    try:
+                        await asyncio.wait_for(room.wait(), pause)
+                    except asyncio.TimeoutError:
+                        pass
+                    if event.channel not in selected_channels(server):
+                        return  # Switched off meanwhile.
+
             async def handle(event, send):
                 if await handle_connection_test(event, send):
                     return
@@ -1747,7 +1784,7 @@ def install_personal_chat(app, server):
                     initiative.received(event, send)
                     for attempt in range(2):
                         try:
-                            await service.handle(event, send)
+                            await answer(event, send)
                             runtime['errors'].pop(event.channel, None)
                             break
                         except Exception:
@@ -1774,9 +1811,6 @@ def install_personal_chat(app, server):
                         # A notice persistence/transport failure cannot stop reception
                         # or replace the original generation error.
                         server._safe_log('personal_chat_failure_notice_unavailable', channel=event.channel)
-                    if getattr(exc, 'code', None) == _UNSAVED:
-                        _publish_status(server, runtime)
-                        await asyncio.sleep(_UNSAVED_RETRY_SECONDS)  # A message still in line comes back at once.
                 finally:
                     _publish_status(server, runtime)
 
@@ -1797,12 +1831,13 @@ def install_personal_chat(app, server):
                     _publish_status(server, runtime)
                     return False
                 try:
-                    return await service.ingest(event)
+                    await service.ingest(event)
+                    room.set()
                 except (OSError, RuntimeError) as exc:
                     if getattr(exc, 'code', None) != _UNSAVED:
                         raise
                     # The message is kept in memory and stays in line. Hanging up here lost the ones right behind it;
-                    # ``handle`` saves before it writes anything, and tries again until the disk has room.
+                    # ``answer`` saves before anything is written, and tries again until the disk has room.
                     server._safe_log('personal_chat_intake_unsaved', channel=event.channel)
 
             handle.ingest = ingest
