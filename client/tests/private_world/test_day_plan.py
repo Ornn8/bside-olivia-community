@@ -107,3 +107,112 @@ def test_episode_uses_todays_authored_outcomes():
         {'day_plan': plan, 'selected_activity': {'kind': 'reading', 'focus': '和声学作业第三题'}}))
     assert episode['result']['detail'] == '和声学作业第三题做完了'
     assert set(seen['state']['paths']) == {'plan_0', 'plan_1', 'pause'}
+
+
+def test_unusable_answers_stop_after_three_in_a_day_and_a_cut_off_one_asks_for_less(tmp_path, monkeypatch):
+    """12-14..12-28: DeepSeek plans cut off at 8,192 tokens were written again every hour."""
+    from llm_gateway import ProviderProtocolError
+    class CutOff(Gateway):
+        async def complete_structured_scoped(self, messages, **kwargs):
+            self.calls.append((messages, kwargs))
+            raise ProviderProtocolError('structured_truncated')
+    store, gateway = DailyLifeStore(tmp_path / 'life.db'), CutOff()
+    for _ in range(6):
+        day_plan._FAILED_AT.clear()      # an hour passed, or the app was started again
+        assert asyncio.run(day_plan.ensure(store, gateway, now=NOW, persona='')) is None
+    assert len(gateway.calls) == day_plan.MAX_SPOILED
+    assert day_plan.SHORTER not in gateway.calls[0][0][0]['content']
+    assert all(call[0][0]['content'].endswith(day_plan.SHORTER) for call in gateway.calls[1:])
+    day_plan._FAILED_AT.clear()
+    tomorrow = Gateway()
+    assert asyncio.run(day_plan.ensure(store, tomorrow, now=datetime(2026, 10, 1, 1, tzinfo=timezone.utc), persona='')) is not None
+    assert day_plan.SHORTER not in tomorrow.calls[0][0][0]['content']
+
+
+def test_a_connection_that_failed_does_not_use_up_the_day(tmp_path):
+    store, offline = DailyLifeStore(tmp_path / 'life.db'), Gateway(fail=True)
+    for _ in range(5):
+        day_plan._FAILED_AT.clear()
+        assert asyncio.run(day_plan.ensure(store, offline, now=NOW, persona='')) is None
+    day_plan._FAILED_AT.clear()
+    assert len(offline.calls) == 5
+    assert asyncio.run(day_plan.ensure(store, Gateway(), now=NOW, persona='')) is not None
+
+
+def test_a_model_that_never_answers_is_not_asked_every_hour(tmp_path):
+    """12-26..12-28: two accounts asked for 14, 26 and 24 plans a day that Fable or Gemini never answered, one an hour."""
+    from llm_gateway import ProviderRetryableError
+    class Silent(Gateway):
+        async def complete_structured_scoped(self, messages, **kwargs):
+            self.calls.append((messages, kwargs))
+            raise ProviderRetryableError(504)
+    store, gateway = DailyLifeStore(tmp_path / 'life.db'), Silent()
+    for _ in range(6):
+        day_plan._FAILED_AT.clear()
+        assert asyncio.run(day_plan.ensure(store, gateway, now=NOW, persona='')) is None
+    day_plan._FAILED_AT.clear()
+    assert len(gateway.calls) == day_plan.MAX_SPOILED
+    assert day_plan.SHORTER not in gateway.calls[-1][0][0]['content']
+
+
+def test_only_a_plan_on_the_relay_is_written_with_little_or_no_thinking():
+    from llm_gateway import GatewayConfig, GatewayRequestScope, OpenAICompatibleAdapter
+    from original_client_relay_api import RELAY_BASE
+    def body(model, request_id, base=RELAY_BASE):
+        gateway = OpenAICompatibleAdapter(GatewayConfig(base_url=base, model=model))
+        return gateway._body(({'role': 'user', 'content': 'x'},), stream=False,
+                             scope=GatewayRequestScope.BACKGROUND_REASONING, request_id=request_id)
+    assert body('deepseek-flash', 'day-plan:2026-12-28')['reasoning_effort'] == 'none'
+    assert body('gemini-4-argon', 'day-plan:2026-12-28')['reasoning_effort'] == 'low'
+    assert 'reasoning_effort' not in body('gemini-4-argon', 'personal-chat:1')
+    assert 'reasoning_effort' not in body('deepseek-flash', 'diary:2026-12-28')
+    assert 'reasoning_effort' not in body('claude-haiku-5-5', 'day-plan:2026-12-28')
+    assert 'reasoning_effort' not in body('deepseek-flash', 'day-plan:2026-12-28', 'https://api.example.com/v1')
+
+
+def test_after_a_day_without_a_plan_the_next_day_is_tried_twice(tmp_path):
+    """A model that never manages a plan was asked three times a day, every day."""
+    from datetime import timedelta
+    from llm_gateway import ProviderProtocolError
+    class CutOff(Gateway):
+        async def complete_structured_scoped(self, messages, **kwargs):
+            self.calls.append((messages, kwargs))
+            raise ProviderProtocolError('structured_truncated')
+    store = DailyLifeStore(tmp_path / 'life.db')
+    def tries(day, gateway):
+        for _ in range(5):
+            day_plan._FAILED_AT.clear()
+            asyncio.run(day_plan.ensure(store, gateway, now=NOW + timedelta(days=day), persona=''))
+        day_plan._FAILED_AT.clear()
+        return len(gateway.calls)
+    assert [tries(day, CutOff()) for day in range(3)] == [day_plan.MAX_SPOILED, 2, 2]
+    assert tries(3, Gateway()) == 1 and day_plan.load(store, NOW + timedelta(days=3)) is not None
+    assert tries(4, CutOff()) == day_plan.MAX_SPOILED     # it can write one again
+
+
+@pytest.mark.parametrize('trouble', ['too long unless told to be short', 'one bad moment'])
+def test_a_lost_day_does_not_cost_the_days_after_it_their_plan(tmp_path, trouble):
+    """With one try a day the request for a shorter plan was never made: a model that writes too long lost every day."""
+    from datetime import timedelta
+    from llm_gateway import ProviderProtocolError, ProviderRetryableError
+    class Service(Gateway):
+        day, down = None, True
+        async def complete_structured_scoped(self, messages, **kwargs):
+            self.calls.append((messages, kwargs))
+            first, self.day = self.day != kwargs['request_id'], kwargs['request_id']
+            if self.down or trouble == 'one bad moment' and first:
+                error = ProviderRetryableError()
+                error.status = 502
+                raise error
+            if trouble != 'one bad moment' and day_plan.SHORTER not in messages[0]['content']:
+                raise ProviderProtocolError('structured_truncated')
+            return SimpleNamespace(text=json.dumps(self.value, ensure_ascii=False))
+    store, gateway, planned = DailyLifeStore(tmp_path / 'life.db'), Service(), []
+    for day in range(5):
+        gateway.down = day == 0                            # the first day is lost, whatever the reason
+        for _ in range(5):
+            day_plan._FAILED_AT.clear()
+            asyncio.run(day_plan.ensure(store, gateway, now=NOW + timedelta(days=day), persona=''))
+        planned.append(day_plan.load(store, NOW + timedelta(days=day)) is not None)
+    day_plan._FAILED_AT.clear()
+    assert planned == [False, True, True, True, True]

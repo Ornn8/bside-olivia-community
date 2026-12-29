@@ -78,6 +78,24 @@ def test_confirm_validation_and_write_failure(server, monkeypatch):
     assert server.store.letter_trash == {}
 
 
+def test_a_restore_that_could_not_be_saved_can_be_asked_for_again(server, monkeypatch):
+    server.store.letters.append(dict(letter_id='b', content='第二封', reply_text='第二封回信',
+                                     letter_status='COMPLETED', created_at=200))
+    original = deepcopy(server.store.letters)
+    for letter in ('a', 'b'):
+        assert call(server, 'delete', {'letter_id': letter, 'part': 'user'})['code'] == 0
+    first = next(key for key, entry in server.store.letter_trash.items() if entry['letter_id'] == 'a')
+    persist = server._persist_store_state
+    def fail():
+        raise server.StoreStateUnavailable()
+    monkeypatch.setattr(server, '_persist_store_state', fail)
+    assert call(server, 'restore', {'id': first})['code'] == 503
+    assert {entry['status'] for entry in server.store.letter_trash.values()} == {'deleted'}
+    monkeypatch.setattr(server, '_persist_store_state', persist)
+    assert call(server, 'restore', {'id': first})['code'] == 0
+    assert server.store.letters[0]['content'] == original[0]['content'] and server.store.letters[1]['content'] == ''
+
+
 @pytest.mark.parametrize('format', ['backup', 'offline', 'legacy'])
 def test_old_archive_formats_restore_exact_bytes(server, monkeypatch, tmp_path, format):
     from runtime.memory.local_memory import LocalMemoryAdapter

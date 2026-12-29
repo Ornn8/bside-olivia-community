@@ -14,6 +14,7 @@ import logging
 import os
 from pathlib import Path
 
+from runtime.store_rows import or_later
 from runtime.ui_i18n_backend import tr
 from . import cover_chat
 from .cover_chat import CoverFailure
@@ -218,24 +219,24 @@ async def _send(server, row, send, mp3, title):
     from .backend import persist_chat
     from .speech import filename
     row.update(cover_file=str(mp3), cover_status='SENDING')
-    await persist_chat(server)
+    await or_later(persist_chat, server)  # The song is made: it goes out even while nothing can be saved.
     try:
         receipt = await send.file(mp3, filename(song_name(row, title)))
         if not receipt:
             raise ValueError('QQ_FILE_ACK_INVALID')
     except asyncio.CancelledError:
         row['cover_status'] = 'UNKNOWN'
-        await persist_chat(server)
+        await or_later(persist_chat, server)
         raise
     except Exception as exc:
         from .qq import QQFileRejected
         rejected = isinstance(exc, QQFileRejected)
         row['cover_status'] = 'FAILED' if rejected else 'UNKNOWN'
-        await persist_chat(server)
+        await or_later(persist_chat, server)
         raise CoverFailure('QQ_FILE_REJECTED' if rejected else 'QQ_FILE_UNCONFIRMED') from None
     row.update(cover_status='DELIVERED', cover_delivery_receipt=str(receipt),
                cover_completed_at=datetime.now(timezone.utc).isoformat())
-    await persist_chat(server)
+    await or_later(persist_chat, server)
     from runtime.private_world.plan_closure import schedule_settle
     schedule_settle(server, row)  # a promise of this reply to sing it is done
     await finish(server, row, send)
@@ -268,7 +269,7 @@ async def finish(server, row, send):
         except Exception as exc:  # noqa: BLE001 - the file is sent; the library entry is a convenience
             row['cover_library'] = 'FAILED'
             log.info('COVER_LIBRARY_IMPORT_FAILED %s', type(exc).__name__)
-        await persist_chat(server)
+        await or_later(persist_chat, server)
     if not row.get('cover_finished'):
         from runtime.media.song_sources import SongSources, VoiceSources
         request = row.get('cover_request') or {}
@@ -277,4 +278,4 @@ async def finish(server, row, send):
         import shutil
         shutil.rmtree(folder, ignore_errors=True)
         row['cover_finished'] = True
-        await persist_chat(server)
+        await or_later(persist_chat, server)

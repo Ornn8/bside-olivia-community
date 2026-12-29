@@ -12,6 +12,7 @@ import tempfile
 import wave
 
 import aiohttp
+from runtime import store_rows
 from runtime.image_understanding import _vision_connection, _allowed_qq_image_url
 
 MEDIA_RESOLVER = ContextVar('qq_media_resolver', default=None)
@@ -242,7 +243,7 @@ async def understand_incoming(server, event, row):
             # after a restart or when the final reply itself needs a retry.
             attempted.append(identity)
             try:
-                server._persist_store_state()
+                await store_rows.save(server)
             except Exception:
                 attempted.remove(identity)
                 raise
@@ -251,7 +252,7 @@ async def understand_incoming(server, event, row):
                     else await describe_media(server, path, kind, name, operation))
             item['input_id'] = identity
             observations.append(item)
-            server._persist_store_state()
+            await store_rows.save(server)
             if kind == 'audio':
                 await keep_voice(server, event, row, path, identity, item.get('heard_text') or item['summary'])  # a voice she may sing back
         except asyncio.CancelledError:
@@ -263,7 +264,7 @@ async def understand_incoming(server, event, row):
         row['incoming_media_failed_codes'] = codes[:4]
     row['incoming_media_failed'] = failed
     row['incoming_media_status'] = 'PARTIAL' if failed else 'COMPLETED'
-    server._persist_store_state()
+    await store_rows.save(server)
 
 
 def evidence(row):

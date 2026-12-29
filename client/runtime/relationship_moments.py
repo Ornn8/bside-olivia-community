@@ -42,8 +42,10 @@ def moments(ledger, limit=5):
     return [dict(zip(('id', 'occurred_at', 'kind', 'user_quote', 'reply_quote', 'source_id', 'sensitive'), row)) for row in rows]
 
 
-def sync_messages(ledger, rows):
-    identities = [row['letter_id'] for row in rows if isinstance(row.get('letter_id'), str)]
+def sync_messages(ledger, rows, identities=None):
+    """``rows`` may be only those that changed; then ``identities`` names every message still in the store."""
+    if identities is None:
+        identities = [row['letter_id'] for row in rows if isinstance(row.get('letter_id'), str)]
     with ledger._connection() as db:
         initialize(db)
         db.executemany('INSERT OR IGNORE INTO relationship_message_sources VALUES (?,?)',

@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import time
 
+from runtime import store_rows
 from runtime.ui_i18n_backend import tr
 
 
@@ -154,10 +155,12 @@ async def remember(server, key, meta, channel='client'):
     row = next(r for r in rows if (r.get('letter_id') if channel == 'qq' else r.get('job_id')) == key)
     meta = validate_meta(meta, source=(row.get('piano_input') or row.get('input') or {}).get('source', 'midi'),
                          original_max_seconds=row.get('piano_original_max_seconds', 480))
+    if row.get('piano_meta') == meta and row.get('piano_completed_at'):
+        return  # The chat recovery pass comes by here every 30 s for as long as the row exists.
     row['piano_meta'] = meta
     row.setdefault('piano_completed_at', datetime.now(timezone.utc).isoformat())
-    # This projection is consumed by the existing durable memory outbox.
-    server._persist_store_state()
+    # This projection is consumed by the existing durable memory outbox. The recording exists: saved now or later.
+    await store_rows.or_later(store_rows.save, server)
 
 
 def memory_rows(row):

@@ -8,7 +8,7 @@ from pathlib import Path
 from contextvars import ContextVar
 from datetime import datetime
 
-from runtime import proactive_config
+from runtime import proactive_config, store_rows
 
 _jobs = {}
 _MAX_FAILURES = 4
@@ -146,7 +146,7 @@ async def attach_contact_asset(server, row):
         row.update(image_status='COMPLETED', prepared_image=str(path), contact_asset=True,
                    reply_image_url=f'http://127.0.0.1:{server.PORT}/toy/media/{path.name}',
                    image_resolution='1K', image_render_mode='native', image_phase='ready')
-    server._persist_store_state()
+    await store_rows.save(server)
 
 
 def schedule(server, row):
@@ -421,7 +421,7 @@ async def _jev_photo_plan(server, row, content, text, reference, photo_id, port)
                 **{key: answers[key] for key in ('photo_type', 'room', 'time_of_day')}}
         saved = {'binding': binding, 'plan': plan}
         row['image_semantic_plan'] = saved
-        server._persist_store_state()
+        await store_rows.save(server)
     if (not isinstance(saved, dict) or saved.get('binding') != binding
             or not isinstance(saved.get('plan'), dict)):
         raise ValueError('IMAGE_GENERATION_BINDING_CHANGED')
@@ -473,7 +473,7 @@ async def prepare(server, row, content, text, *, channel='letter', on_ready=None
         # finished letter waits for a photo that will never come.
         if row.get('image_status') not in ('COMPLETED', 'SKIPPED', 'FAILED'):
             row['image_status'] = 'SKIPPED'
-            server._persist_store_state()
+            await store_rows.save(server)
         return
     if any(item.get('asset_url') for item in contact_photos(row)):
         await attach_contact_asset(server, row)
@@ -497,22 +497,35 @@ async def prepare(server, row, content, text, *, channel='letter', on_ready=None
                 pass
 
 
+async def _save_started(server, row):
+    """Before a new order this raises when the row cannot be saved, and nothing is ordered. A photo ordered earlier (its
+    receipt is required) is only fetched again, saved or not."""
+    if row.get('image_receipt_required'):
+        await store_rows.or_later(store_rows.save, server)
+    else:
+        try:
+            await store_rows.save(server)
+        except BaseException:
+            server._media_waits_for_save = True  # A letter's photo is started again once there is room.
+            raise
+
+
 async def _prepare_once(server, row, content, text, *, channel='letter', on_ready=None):
     settings = row.setdefault('image_reply_settings', server.video_reply_settings_store.image_snapshot())
     if row.get('image_status') == 'COMPLETED':
         # A previous final state write may have failed after validating the file.
-        server._persist_store_state()
+        await store_rows.or_later(store_rows.save, server)
         return
     if row.get('image_status') in ('COMPLETED', 'SKIPPED', 'FAILED'):
         return
     if ((row.get('image_recovery_required') or row.get('image_receipt_required') and row.get('image_generation_binding'))
             and not row.get('image_plan') and not row.get('image_server_request')):
         row.update(image_status='FAILED', image_error_code='IMAGE_RECOVERY_CONTEXT_MISSING')
-        server._persist_store_state()
+        await store_rows.save(server)
         return
     if not settings.get('enabled') or channel not in ('letter', 'qq') or not text.strip() or text.strip() == '[[skip]]':
         row['image_status'] = 'SKIPPED'
-        server._persist_store_state()
+        await store_rows.save(server)
         return
     from runtime.remote_generation import RemoteGeneration
     row['image_phase'] = 'configuration'
@@ -520,11 +533,11 @@ async def _prepare_once(server, row, content, text, *, channel='letter', on_read
         api = RemoteGeneration(os.environ.get('OLIVIA_GPU_API_URL', ''), os.environ.get('OLIVIA_GPU_API_KEY', ''))
     except Exception:
         row.update(image_status='FAILED', image_error_code='GPU_NOT_CONFIGURED')
-        server._persist_store_state()
+        await store_rows.save(server)
         return
     if not api.url or not api.token:
         row.update(image_status='FAILED', image_error_code='GPU_NOT_CONFIGURED')
-        server._persist_store_state()
+        await store_rows.save(server)
         return
     def progress(phase, task):
         facts = {'image_phase': phase}
@@ -539,9 +552,12 @@ async def _prepare_once(server, row, content, text, *, channel='letter', on_read
             changes = {**changes, 'image_charge': charge}     # 1130: what this photo cost, for the failure notice
         if any(row.get(key) != value for key, value in changes.items()):
             row.update(changes)
-            server._persist_store_state()
+            try:
+                server._persist_store_state()
+            except (OSError, RuntimeError):
+                pass  # Called from inside the order: a photo already ordered goes on, the upkeep loop saves this.
     api.progress = progress
-    row['image_status'] = 'PLANNING'; progress('planning', {}); server._persist_store_state()
+    row['image_status'] = 'PLANNING'; progress('planning', {}); await _save_started(server, row)
     receipt = None
     try:
         identity = str(row.get('letter_id') or row.get('exchange_id') or row.get('id'))
@@ -604,16 +620,16 @@ async def _prepare_once(server, row, content, text, *, channel='letter', on_read
                 plan['room'] = 'none'
             if plan['attach'] and not _scene_matches_location(plan['room'], current_location):
                 row.update(image_status='SKIPPED', image_skip_reason='SCENE_CONFLICT')
-                server._persist_store_state()
+                await store_rows.save(server)
                 return
             from runtime.wardrobe import dress_photo
             plan = dress_photo(plan, settings)
-            row['image_plan'] = plan; server._persist_store_state()
+            row['image_plan'] = plan; await store_rows.save(server)
         plan = row['image_plan']
         if not plan['attach']:
             if is_companion_image(row):
                 raise ValueError('IMAGE_PLAN_INVALID')
-            row['image_status'] = 'SKIPPED'; server._persist_store_state(); return
+            row['image_status'] = 'SKIPPED'; await store_rows.save(server); return
         progress('dependency', {})
         try:
             from PIL import Image
@@ -638,7 +654,7 @@ async def _prepare_once(server, row, content, text, *, channel='letter', on_read
             _validate_output(p, settings['resolution'])
         if on_ready is not None and not path.exists():
             await on_ready()
-        row['image_status'] = 'GENERATING';server._persist_store_state()
+        row['image_status'] = 'GENERATING';await _save_started(server, row)
         progress('waiting', {})
         # QQ media bypasses the shared letter-media lock.
         from contextlib import nullcontext
@@ -686,7 +702,7 @@ async def _prepare_once(server, row, content, text, *, channel='letter', on_read
     finally:
         if receipt is not None and receipt.is_file():
             row['image_receipt_required'] = True
-        server._persist_store_state()
+        await store_rows.or_later(store_rows.save, server)
 
 
 async def _server_photo(server, row, content, text, api, photo_id, settings, progress, channel, on_ready):
@@ -724,13 +740,13 @@ async def _server_photo(server, row, content, text, api, photo_id, settings, pro
         raise ValueError('IMAGE_GENERATION_BINDING_CHANGED')
     _check_receipt(receipt, fingerprint, payload, row.get('image_receipt_required', False))
     row['image_server_planned'] = True
-    server._persist_store_state()
+    await _save_started(server, row)
     def validate(output):
         _validate_output(output, settings['resolution'])
     if on_ready is not None and not path.exists():
         await on_ready()
     row['image_status']='GENERATING'
-    server._persist_store_state()
+    await _save_started(server, row)
     from contextlib import nullcontext
     try:
         async with (nullcontext() if channel=='qq' else server.media_semaphore):
@@ -745,7 +761,7 @@ async def _server_photo(server, row, content, text, api, photo_id, settings, pro
             row['share_video_event'] = shared
         if row.get('share_video_photo_fallback'):
             raise ValueError('IMAGE_PLAN_INVALID')
-        server._persist_store_state()
+        await store_rows.or_later(store_rows.save, server)
         return
     plan=task.get('media_plan')
     if (not isinstance(plan,dict) or plan['photo_type'] not in PHOTO_TYPES or plan['room'] not in ROOMS

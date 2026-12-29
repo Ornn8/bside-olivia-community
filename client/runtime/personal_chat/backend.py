@@ -15,6 +15,7 @@ from aiohttp import web
 from llm_gateway import GatewayRequestScope
 
 from .service import JEV_ERROR_CODES, PersonalChatService, persist_state
+from runtime.store_rows import or_later
 from runtime.ui_i18n_backend import tr
 from runtime.private_world.life_rhythm import LOCAL
 from runtime.reply.jev_billing import account_key_missing
@@ -147,7 +148,7 @@ async def deliver_default_voice(server, row, send):
             row['default_voice_status'] = 'SKIPPED'
             return
         row['default_voice_status'] = 'SENDING'
-        await persist_chat(server)
+        await or_later(persist_chat, server)  # The voice is made: it goes out even while nothing can be saved.
         ack = await send.audio(str(path))
         row['default_voice_status'] = ('DELIVERED' if type(ack) in (str, int) and str(ack) else 'UNKNOWN')
         if row['default_voice_status'] == 'DELIVERED':
@@ -160,7 +161,7 @@ async def deliver_default_voice(server, row, send):
     finally:
         row['default_voice_seconds'] = round(monotonic() - started, 4)
         _discard_chat_audio(path)
-        await persist_chat(server)
+        await or_later(persist_chat, server)
 
 
 _CALL_AVAILABLE = {'checked_at': 0.0, 'available': False}
@@ -359,11 +360,22 @@ def _publish_status(server, runtime):
     if callable(writer):
         try:
             writer(server._state_root() / "personal-chat-status.json", json.dumps(value, sort_keys=True))
-        except OSError:
+        except (OSError, RuntimeError):  # the writer reports a full disk as StoreStateUnavailable
             # This diagnostic projection is not the durable conversation store.
             # A failed status write must not stop listeners or recovery work.
             server._safe_log('personal_chat_status_write_failed',
                              error_code='PERSONAL_CHAT_STATUS_WRITE_FAILED')
+
+
+_UNSAVED = 'STORE_STATE_UNAVAILABLE'  # local_server.StoreStateUnavailable: the store could not be written
+
+
+def _unsaved_pauses():
+    """Seconds between two tries to save a message on a full disk; every try writes the whole store."""
+    pause = 10
+    while True:
+        yield pause
+        pause = min(pause * 2, 300)
 
 
 async def persist_chat(server):
@@ -1264,7 +1276,7 @@ async def share_moment_video(server, row):
         'DAILY_VIDEO_CONSENT_REQUIRED': 'consent_required',
         'DAILY_VIDEO_CAPABILITY_UNAVAILABLE': 'capability_unavailable',
     }.get(row['share_video_status'], 'other')
-    await persist_chat(server)
+    await or_later(persist_chat, server)
 
 
 async def prepare_chat_photo(server, row, send):
@@ -1304,7 +1316,7 @@ async def deliver_photo(server, row, send):
         queued = getattr(worker, 'get', lambda _: None)(row['share_video_event'])
         if queued is not None:
             row.update(share_video_status='SHARE_QUEUED', share_video_result='queued')
-            await persist_chat(server)
+            await or_later(persist_chat, server)
         else:
             from runtime.image_reply import start_video_photo_fallback
             row.setdefault('share_video_result', 'other')
@@ -1316,14 +1328,14 @@ async def deliver_photo(server, row, send):
     if callable(getattr(send, 'is_available', None)) and not send.is_available():
         return  # Safe to send the saved picture only when a later owner replay reconnects.
     row['image_delivery_status'] = 'SENDING'
-    await persist_chat(server)
+    await or_later(persist_chat, server)  # The photo is made: it goes out even while nothing can be saved.
     try:
         receipt = await send.image(row['prepared_image'])
         if isinstance(receipt, bool) or not isinstance(receipt, (str, int)) or not str(receipt):
             raise RuntimeError('QQ_SEND_UNCONFIRMED')
     except BaseException:
         row['image_delivery_status'] = 'UNKNOWN'
-        await persist_chat(server)
+        await or_later(persist_chat, server)
         raise
     row.update(image_delivery_status='DELIVERED', image_delivery_receipt=str(receipt),
                image_world_status='PENDING')
@@ -1344,7 +1356,7 @@ async def deliver_photo(server, row, send):
         row['private_world_reply_sha256'] = hashlib.sha256(row['reply_text'].encode()).hexdigest()
         row['private_world_semantic_key'] = 'canonical.' + hashlib.sha256(row['letter_id'].encode()).hexdigest()
         row.pop('error_code', None)
-    await persist_chat(server)
+    await or_later(persist_chat, server)
     await commit_image_memory(server, row)
 
 
@@ -1376,6 +1388,7 @@ async def _commit_candidates(server, row):
     if row.get("private_world_status") != "COMMITTED":
         return  # Candidate evidence requires the canonical world delivery first.
     if row.get("candidate_delivery_status") not in {"CREATED", "DUPLICATE", "SKIPPED", "DISABLED"}:
+        before = dict(row)
         if ('candidate_analysis_attempts' not in row
                 and row.get('consumer_error_code') == 'PERSONAL_CHAT_CANDIDATE_UNAVAILABLE'):
             # Existing failed queues already spent this budget before the fix.
@@ -1386,7 +1399,8 @@ async def _commit_candidates(server, row):
                 row.setdefault('candidate_analysis_failure_reason', 'PRIVATE_WORLD_CANDIDATE_ANALYSIS_UNAVAILABLE')
             if row.get('candidate_analysis_retry_status') in {'TERMINAL_REJECTION', 'EXHAUSTED'}:
                 row.pop('candidate_analysis_retry_at', None)
-                await persist_chat(server)
+                if row != before:  # Every recovery pass comes by here for as long as the row exists.
+                    await persist_chat(server)
                 return
         if row.get('origin') == 'proactive':
             row['candidate_delivery_status'] = 'SKIPPED'
@@ -1729,6 +1743,36 @@ def install_personal_chat(app, server):
                     return True
                 return False
 
+            room = asyncio.Event()  # A message was saved: the disk takes writes again.
+
+            def in_line(event):
+                """This message still gets its answer."""
+                keys = dict(event.sources).keys()
+                return any(row.get('binding_id') == event.binding_id and row.get('source_messages', {}).keys() & keys
+                           and (row.get('delivery_status') in {'RECEIVED', 'GENERATED'}
+                                or row.get('delivery_status') == 'FAILED' and row.get('generation_attempts', 0) < 2
+                                and row.get('generation_retryable') is not False)
+                           for row in server.store.personal_chats)
+
+            async def answer(event, send):
+                """A message that cannot be saved is not answered yet and keeps its place until it can be: lined up again
+                behind the later ones it would be passed over as an old message."""
+                for pause in _unsaved_pauses():
+                    try:
+                        return await service.handle(event, send)
+                    except (OSError, RuntimeError) as exc:
+                        if getattr(exc, 'code', None) != _UNSAVED or not in_line(event):
+                            raise
+                        runtime['errors'][event.channel] = _failure_code(exc)
+                    _publish_status(server, runtime)
+                    room.clear()
+                    try:
+                        await asyncio.wait_for(room.wait(), pause)
+                    except asyncio.TimeoutError:
+                        pass
+                    if event.channel not in selected_channels(server):
+                        return  # Switched off meanwhile.
+
             async def handle(event, send):
                 if await handle_connection_test(event, send):
                     return
@@ -1740,7 +1784,7 @@ def install_personal_chat(app, server):
                     initiative.received(event, send)
                     for attempt in range(2):
                         try:
-                            await service.handle(event, send)
+                            await answer(event, send)
                             runtime['errors'].pop(event.channel, None)
                             break
                         except Exception:
@@ -1786,7 +1830,15 @@ def install_personal_chat(app, server):
                     runtime['errors'][event.channel] = 'PERSONAL_CHAT_CONTACT_NOT_ACCEPTED'
                     _publish_status(server, runtime)
                     return False
-                return await service.ingest(event)
+                try:
+                    await service.ingest(event)
+                    room.set()
+                except (OSError, RuntimeError) as exc:
+                    if getattr(exc, 'code', None) != _UNSAVED:
+                        raise
+                    # The message is kept in memory and stays in line. Hanging up here lost the ones right behind it;
+                    # ``answer`` saves before anything is written, and tries again until the disk has room.
+                    server._safe_log('personal_chat_intake_unsaved', channel=event.channel)
 
             handle.ingest = ingest
             handle.pending = lambda channel: service.pending(channel) if channel in selected_channels(server) else ()

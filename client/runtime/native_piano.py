@@ -11,7 +11,7 @@ import uuid
 from aiohttp import web
 from runtime.cloud_service import CloudError
 from runtime.remote_generation import RemoteGeneration
-from runtime import piano
+from runtime import piano, store_rows
 from runtime.piano_collection import account
 from runtime.ui_i18n_backend import tr
 
@@ -99,7 +99,7 @@ async def refresh(server, job):
         if not job.get('task_id'):
             submitted = await remote.request('submit', {'request_id': job['job_id'], 'kind': 'piano', 'input': job['input']})
             job['task_id'] = submitted['task_id']
-            server._persist_store_state()
+            await store_rows.or_later(server._persist_store_state)
         result = await remote.request('status', {'task_id': job['task_id']})
         status = result['status']
         if status == 'succeeded':
@@ -117,7 +117,7 @@ async def refresh(server, job):
             await piano.remember(server, job['job_id'], meta, channel='client')
             job['remembered'] = True
         job.update(status=status, state=STATES[status])
-        server._persist_store_state()
+        await store_rows.or_later(server._persist_store_state)
 
 
 def monitor(server, job):
@@ -195,8 +195,14 @@ async def route(server, path, body, query):
                 if previous is None:
                     previous = {'piano_account': account(server), 'job_id': uuid.uuid4().hex, 'upload_token': token, 'filename': record['filename'],
                                 'created_at': int(time.time()), 'status': 'queued', 'state': 1, 'input': payload}
+                    # Everything in this list is ordered sooner or later (the panel refreshes it every few
+                    # seconds), so a job that could not be saved must not stay in it.
                     server.store.midi_jobs.append(previous)
-                    server._persist_store_state()
+                    try:
+                        server._persist_store_state()
+                    except BaseException:
+                        server.store.midi_jobs.remove(previous)
+                        raise
                 elif previous.get('input') != payload:
                     return server.err(409, 'PIANO_SUBMISSION_ALREADY_STARTED', {})
                 try:
@@ -208,13 +214,13 @@ async def route(server, path, body, query):
                         monitor(server, previous)
                     else:
                         previous.update(state=5, status='failed')
-                        server._persist_store_state()
+                        await store_rows.or_later(server._persist_store_state)
                     raise
                 previous.update(task_id=result['task_id'], state=STATES[result['status']], status=result['status'])
                 # Completion is published only after the local MP3 and memory exist.
                 if previous['state'] == 3:
                     previous.update(state=2, status='running')
-                server._persist_store_state()
+                await store_rows.or_later(server._persist_store_state)
                 monitor(server, previous)
                 return server.ok(projection(server, previous))
         jobs = [j for j in server.store.midi_jobs if j.get('piano_account') == account(server) and (j.get('task_id') or j.get('input')) and not j.get('hidden')]
@@ -249,7 +255,13 @@ async def route(server, path, body, query):
                         job.update(status=result['status'], state=STATES[result['status']])
                 if path.endswith('/deleteJob'):
                     job['hidden'] = True
-                server._persist_store_state()
+                    try:
+                        server._persist_store_state()
+                    except BaseException:
+                        del job['hidden']
+                        raise
+                else:
+                    await store_rows.or_later(server._persist_store_state)
             if job['state'] in {1, 2}:
                 await refresh(server, job)
         return server.ok(projection(server, job))

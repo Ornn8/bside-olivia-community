@@ -42,7 +42,11 @@ def _keep(server, row):
 
 def record_missed(server, reason, now=None):
     now = now or _now()
-    return _keep(server, {'call_id': uuid.uuid4().hex, 'started_at': now.isoformat(), 'missed': True, 'reason': reason})
+    row = {'call_id': uuid.uuid4().hex, 'started_at': now.isoformat(), 'missed': True, 'reason': reason}
+    try:
+        return _keep(server, row)
+    except (OSError, RuntimeError):
+        return row  # She did miss the call: he hears so, and the note about it is saved later.
 
 
 def _clean_transcript(value):
@@ -73,7 +77,8 @@ def _call_language(body):
 
 
 def record_call(server, body, now=None):
-    """The call page's end report. Returns the stored row (idempotent by call_id)."""
+    """The call page's end report. Returns the stored row (idempotent by call_id). When it cannot be saved this raises
+    although the row is kept: the call did happen, and the page or the cloud holds its report and sends it again."""
     now = now or _now()
     call_id = body.get('call_id')
     if not isinstance(call_id, str) or not 8 <= len(call_id) <= 64 or not call_id.replace('-', '').isalnum():

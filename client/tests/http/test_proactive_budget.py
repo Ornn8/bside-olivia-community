@@ -91,6 +91,20 @@ async def main():
     assert assembled == ['past event']
     assert requests[-1][1]['scope'] is GatewayRequestScope.BACKGROUND_REASONING
     assert 'synthetic-persona-marker' in requests[-1][0][0]['content']
+    # On the relay both stages wait as long as it may take to answer.
+    from llm_gateway import RELAY_TIMEOUT_SECONDS
+    from original_client_relay_api import RELAY_BASE
+    waits, wait_for = [], asyncio.wait_for
+    async def recorded(call, timeout):
+        waits.append(timeout)
+        return await wait_for(call, timeout)
+    asyncio.wait_for = recorded
+    server.letters_adapter.gateway.config = SimpleNamespace(base_url=RELAY_BASE)
+    await real_complete(intent, planning=True, turn=turn)
+    await real_complete(intent, planning=False, turn=turn)
+    del server.letters_adapter.gateway.config
+    asyncio.wait_for = wait_for
+    assert waits == [RELAY_TIMEOUT_SECONDS] * 2, waits
     server._refresh_proactive_context()
     for _ in range(144):
         # Reset transient state as on restart; only disk state may limit calls.

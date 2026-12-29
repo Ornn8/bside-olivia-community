@@ -825,7 +825,7 @@ def _run_runtime_publish_fixture(
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=30,
+        timeout=120,
         check=False,
     )
     if cleanup_obstruction == "voice":

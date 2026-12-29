@@ -25,6 +25,12 @@ WRITE_AFTER_HOUR = 1        # yesterday's entry is written after 01:00 local tim
 CATCH_UP_DAYS = 7           # missed days written when the app was closed
 RETRY_AFTER = 3600
 MAX_ATTEMPTS = 3
+# A day whose tries all went to a service that was slow or down is not lost for good: it gets one more try after each
+# of these waits, counted from its last failure, as long as it is not older than LATER_DAYS.
+LATER_WAITS = (86400, 3 * 86400, 7 * 86400)
+LATER_DAYS = 21
+LATER_REASONS = ('TimeoutError', 'ProviderTimeout', 'ProviderRetryableError', 'ProviderEmptyResponse',
+                 'ProviderProtocolError', 'GatewayError')
 WRITE_TIMEOUT_SECONDS = 360  # one writer call; a model that thinks first can need more than the old three minutes
 UNSERVED_CODES = {'PROVIDER_QUOTA_EXHAUSTED', 'PROVIDER_BUSY', 'PROVIDER_AUTH_FAILED'}  # refused before it was served
 # What the last try of a day failed with when the writer answered but nothing could be used, or did not answer in
@@ -745,6 +751,8 @@ class DiaryStore:
             if 'failed_models' not in attempt_columns:
                 # Writers whose reply for this day came back unusable, comma separated: the next try goes elsewhere.
                 db.execute('ALTER TABLE diary_attempts ADD COLUMN failed_models TEXT')
+            if 'later_rounds' not in attempt_columns:
+                db.execute('ALTER TABLE diary_attempts ADD COLUMN later_rounds INTEGER NOT NULL DEFAULT 0')
             columns = {row[1] for row in db.execute('PRAGMA table_info(diary_entries)')}
             if 'style' not in columns:
                 db.execute("ALTER TABLE diary_entries ADD COLUMN style TEXT NOT NULL DEFAULT 'ordinary'")
@@ -1185,6 +1193,23 @@ class DiaryStore:
                 reopened += days_now
         return reopened
 
+    def reopen_later(self, first_day):
+        """Days from first_day on that ran out of tries because the service was slow or down, and have waited long enough
+        (LATER_WAITS), get one more try. They are queued like a day to be written again, so a day that has left the
+        catch-up week in the meantime is still written."""
+        now = time.time()
+        with self._db() as db:
+            rows = db.execute(
+                'SELECT day,later_rounds,last_at FROM diary_attempts WHERE length(day)=10 AND day>=? AND attempts>=? '
+                'AND later_rounds<? AND reason IN (%s) AND day NOT IN (SELECT day FROM diary_entries) '
+                'AND day NOT IN (SELECT day FROM diary_deleted) ORDER BY day' % ','.join('?' * len(LATER_REASONS)),
+                (first_day, MAX_ATTEMPTS, len(LATER_WAITS), *LATER_REASONS)).fetchall()
+            days = [row['day'] for row in rows if now - row['last_at'] >= LATER_WAITS[row['later_rounds']]]
+            db.executemany('UPDATE diary_attempts SET attempts=?,last_at=0,later_rounds=later_rounds+1 WHERE day=?',
+                           [(MAX_ATTEMPTS - 1, day) for day in days])
+            db.executemany('INSERT OR IGNORE INTO diary_rewrite VALUES (?)', [(day,) for day in days])
+        return days
+
     def context(self, now):
         """Bounded reply context: the last few entries, comments and every kept fact."""
         today = local_day(now)
@@ -1588,6 +1613,7 @@ def due_days(store, now):
     latest = local.date() - timedelta(days=1 if local.hour >= WRITE_AFTER_HOUR else 2)
     days = [(latest - timedelta(days=offset)).isoformat() for offset in range(CATCH_UP_DAYS)]
     _optional(lambda: store.retry_rejected(days), None)
+    _optional(lambda: store.reopen_later((latest - timedelta(days=LATER_DAYS - 1)).isoformat()), None)
     # Days the user had written again after deleting a letter come first, whatever their age.
     asked = _optional(store.rewrite_days, [])
     return [*asked, *(day for day in reversed(days) if day not in asked and store.may_attempt(day))]

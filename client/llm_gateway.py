@@ -27,7 +27,7 @@ from runtime.contact_context import current as current_contact, headers as conta
 from runtime.tls import client_tls_context
 from runtime import relay_session
 from runtime.reply.model_capabilities import model_capabilities
-from runtime.reply.model_request_policy import reasoning_request_parameters
+from runtime.reply.model_request_policy import plain_request_parameters, reasoning_request_parameters
 from runtime.official_endpoints import API_ORIGIN, canonical_api_base
 from runtime import output_language, ui_language
 
@@ -35,6 +35,19 @@ from runtime import output_language, ui_language
 PROVIDER_USER_AGENT = "Olivia-Community/0.1"
 # The Olivia relay is the only supported provider; it always requires an account key.
 _RELAY_HOST = urlsplit(API_ORIGIN).hostname
+# The relay gives a slow model 240 s and its front door 300 s. At 180 s the client left before a finished answer
+# came back (gemini-4-argon, 12-28: 229 s in the middle), and asked for another one.
+RELAY_TIMEOUT_SECONDS = 290.0
+
+
+def request_timeout(base_url: str, seconds: float) -> float:
+    """``seconds``, or on the relay at least as long as it may take to answer."""
+    return max(seconds, RELAY_TIMEOUT_SECONDS) if urlsplit(base_url).hostname == _RELAY_HOST else seconds
+
+
+def gateway_timeout(gateway: object, seconds: float) -> float:
+    """``request_timeout`` for the service this gateway calls."""
+    return request_timeout(getattr(getattr(gateway, "config", None), "base_url", None) or "", seconds)
 
 
 def provider_request_headers(base_url: str, *, session_id: str | None = None) -> dict[str, str]:
@@ -246,13 +259,15 @@ class GatewayConfig:
         if not isinstance(options, Mapping):
             options = {}
 
+        base_url = canonical_api_base(str(base_url or "").strip())
         return cls(
             provider=provider,
-            base_url=canonical_api_base(str(base_url or "").strip()),
+            base_url=base_url,
             model=str(model or "").strip(),
             api_key_env=str(api_key_env or "").strip(),
             api_style=_normalize_api_style(api_style),
-            timeout_seconds=_bounded_float(data.get("timeout_seconds", 30.0), 30.0, 0.05, 600.0),
+            timeout_seconds=request_timeout(
+                base_url, _bounded_float(data.get("timeout_seconds", 30.0), 30.0, 0.05, 600.0)),
             reasoning_timeout_seconds=_bounded_float(
                 data.get("reasoning_timeout_seconds", 600.0),
                 600.0,
@@ -961,6 +976,7 @@ class OpenAICompatibleAdapter(Gateway):
             ))
         elif scope in {GatewayRequestScope.SONG_CONTENT, GatewayRequestScope.PROACTIVE_PLANNING}:
             body.update(capabilities.reasoning_parameters(False))
+        body.update(plain_request_parameters(self.config.base_url, self.config.model, request_id))
         from runtime.reply.web_search import apply_search
         body = apply_search(body, self.config.base_url, scope.value if scope is not None else None)
         return body

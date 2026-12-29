@@ -12,11 +12,15 @@ import json
 import re
 from datetime import datetime, timedelta, timezone
 
-from jsonschema import Draft202012Validator
+from jsonschema import Draft202012Validator, ValidationError
 
 SHANGHAI = timezone(timedelta(hours=8))
 RETRY_AFTER = 3600
 _FAILED_AT = {}  # (store, day) -> monotonic failure time; no paid retry loop across users.
+# After this many answers in one day that cannot be used, the catalog serves the rest of it. The day after such
+# a day gets one try: a model that cannot write a plan is not asked three times every day.
+MAX_SPOILED = 3
+SHORTER = '\n上一份写得太长，被截断后作废了。这次写短：每种kind只给1项，每项只给2条经过，每餐只给2种，每句尽量短。'
 PLAN_KINDS = ('practice', 'reading', 'creative', 'housework', 'walk', 'errand', 'shopping')
 MEAL_SLOTS = ('breakfast', 'lunch', 'dinner', 'snack')
 STATUSES = ('partial', 'completed', 'paused', 'failed')
@@ -78,6 +82,28 @@ def _date(now):
 
 def initialize(db):
     db.execute('CREATE TABLE IF NOT EXISTS life_day_plans (day TEXT PRIMARY KEY, payload TEXT NOT NULL)')
+
+
+def _spoiled(store, day):
+    """(unusable answers received for this day, whether the last one was cut off for its length)."""
+    with store._db() as db:
+        db.execute('CREATE TABLE IF NOT EXISTS life_day_plan_spoiled (day TEXT PRIMARY KEY, count INTEGER NOT NULL, '
+                   'too_long INTEGER NOT NULL)')
+        row = db.execute('SELECT count, too_long FROM life_day_plan_spoiled WHERE day=?', (day,)).fetchone()
+    return (row[0], bool(row[1])) if row else (0, False)
+
+
+def _spoil(store, day, too_long):
+    count, _ = _spoiled(store, day)
+    with store._db() as db:
+        db.execute('INSERT OR REPLACE INTO life_day_plan_spoiled VALUES (?,?,?)', (day, count + 1, int(too_long)))
+
+
+def _wasted(store, when):
+    """That day had unusable answers and never got a plan. The day after it gets two tries: the second one can still
+    ask for a shorter plan, or make up for one bad moment of the service."""
+    spoiled, _ = _spoiled(store, _date(when))
+    return bool(spoiled) and load(store, when) is None
 
 
 def load(store, now):
@@ -157,6 +183,9 @@ async def ensure(store, gateway, *, now, persona, weather=None, schedule=None, t
     day = (str(store.path), _date(now))
     if day in _FAILED_AT and time.monotonic() - _FAILED_AT[day] < RETRY_AFTER:
         return None
+    spoiled, too_long = _spoiled(store, day[1])
+    if spoiled >= MAX_SPOILED or spoiled >= 2 and _wasted(store, now - timedelta(days=1)):
+        return None
     local = now.astimezone(SHANGHAI)
     packet = {'date': local.date().isoformat(), 'weekday': '一二三四五六日'[local.weekday()],
               'weekend': local.weekday() >= 5, 'time': local.isoformat(),
@@ -165,9 +194,9 @@ async def ensure(store, gateway, *, now, persona, weather=None, schedule=None, t
               'activity_kinds': list(PLAN_KINDS),
               'recent_places': recent_places(store, now)}
     packet['persona'] = packet['persona'][:6000]
-    messages = ({'role': 'system', 'content': PROMPT},
+    messages = ({'role': 'system', 'content': PROMPT + (SHORTER if too_long else '')},
                 {'role': 'user', 'content': json.dumps(packet, ensure_ascii=False, separators=(',', ':'))})
-    from llm_gateway import GatewayRequestScope
+    from llm_gateway import GatewayRequestScope, InvalidGatewayInput, ProviderProtocolError, ProviderTimeout
     structured = getattr(gateway, 'complete_structured_scoped', None)
     if structured is None:
         return None
@@ -175,8 +204,14 @@ async def ensure(store, gateway, *, now, persona, weather=None, schedule=None, t
         result = await asyncio.wait_for(structured(messages, request_id='day-plan:' + packet['date'],
             scope=GatewayRequestScope.BACKGROUND_REASONING, response_format=FORMAT), timeout=timeout_seconds)
         plan = validate(json.loads(result.text))
-    except Exception:
+    except Exception as exc:
         _FAILED_AT[day] = time.monotonic()
+        # An answer came and was no use, the wait ran out while it was still being written, or the service got none
+        # from the model. A connection that failed before that is not counted.
+        if (isinstance(exc, (ProviderProtocolError, ProviderTimeout, InvalidGatewayInput, ValueError, ValidationError,
+                             TimeoutError)) or (getattr(exc, 'status', None) or 0) >= 500):
+            _spoil(store, day[1], too_long='truncated' in str(getattr(exc, 'diagnostic_detail', None))
+                   or getattr(exc, 'code', None) == 'OUTPUT_TOO_LONG')
         return None
     with store._db() as db:
         initialize(db)

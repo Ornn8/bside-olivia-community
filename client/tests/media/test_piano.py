@@ -57,7 +57,11 @@ def test_native_and_qq_records_are_visible_only_after_completion():
     server = SimpleNamespace(store=SimpleNamespace(midi_jobs=[dict(job_id='native', piano_meta=meta)], personal_chats=[]),
                              _persist_store_state=lambda: None)
     assert piano.recent_context(server, 'owner') == ''
+    saves = []
+    server._persist_store_state = lambda: saves.append(1)
     asyncio.run(piano.remember(server, 'native', meta))
+    asyncio.run(piano.remember(server, 'native', dict(meta)))  # the recovery pass, every 30 s
+    assert saves == [1]
     assert '客户端上传 MIDI' in piano.recent_context(server, 'owner')
     row = dict(letter_id='qq', channel='qq', binding_id='owner', piano_meta=meta,
                piano_completed_at='2026-10-01T00:00:00+00:00', piano_delivery_status='UNKNOWN')

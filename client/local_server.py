@@ -27,7 +27,7 @@ from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
-from typing import Callable, Mapping
+from typing import Callable, Mapping, Sequence
 
 from aiohttp import web
 
@@ -48,6 +48,8 @@ from llm_gateway import (
     UnconfiguredAdapter,
     api_key_configured,
     create_gateway,
+    gateway_timeout,
+    request_timeout,
     load_gateway_config,
     supports_scoped_reasoning,
 )
@@ -69,6 +71,7 @@ from letter_triage import (
 )
 from runtime.media.media_paths import configured_media_path
 from runtime import output_language
+from runtime import store_rows
 from runtime.ui_i18n_backend import tr
 from runtime.media.local_song_library import LocalSongLibrary, LocalSongError
 from music_reply import (
@@ -633,7 +636,7 @@ def apply_runtime_llm_config(
         api_key_env=key_env,
         api_style="chat_completions",
         stream=True,
-        timeout_seconds=180.0,
+        timeout_seconds=request_timeout(managed.base_url, 180.0),
         max_retries=managed.max_retries,
         requires_api_key=managed.requires_api_key,
     )
@@ -1301,8 +1304,13 @@ _CURRENT_STORE_CAPABILITIES = frozenset(
 )
 
 
+class _SaveFailed(str):
+    """The store's error code after a save that failed, such as on a full disk: the next save tries again.
+    A plain code means the saved file is damaged: while no good copy was read it is never written over."""
+
+
 def _require_store_state_available() -> None:
-    if _store_state_error_code is not None:
+    if _store_state_error_code is not None and not isinstance(_store_state_error_code, _SaveFailed):
         raise StoreStateUnavailable(_store_state_error_code)
 
 
@@ -1409,7 +1417,7 @@ def _fsync_store_directory(root: Path) -> None:
         _os.close(descriptor)
 
 
-def _atomic_write_store_file(path: Path, serialized: str) -> None:
+def _atomic_write_store_file(path: Path, serialized: str | bytes) -> None:
     descriptor: int | None = None
     temporary: Path | None = None
     try:
@@ -1419,10 +1427,11 @@ def _atomic_write_store_file(path: Path, serialized: str) -> None:
             suffix=".tmp",
         )
         temporary = Path(temporary_name)
-        handle = _os.fdopen(descriptor, "w", encoding="utf-8", newline="")
+        data = serialized.encode("utf-8") if isinstance(serialized, str) else serialized
+        handle = _os.fdopen(descriptor, "wb")
         descriptor = None
         with handle:
-            handle.write(serialized)
+            handle.write(data)
             handle.flush()
             _os.fsync(handle.fileno())
         for attempt in range(5):
@@ -1492,14 +1501,38 @@ def _has_saved_video_order(letter) -> bool:
         return False
 
 
-def _load_store_state() -> None:
+def _keep_unreadable_store(state: Path) -> Path | None:
+    """Move a state.json that cannot be read aside before the backup's copy takes its place."""
+    kept = state.with_name(f"{state.name}.unreadable-{time.strftime('%Y%m%d-%H%M%S')}")
+    try:
+        if not state.exists():
+            return None
+        state.rename(kept)
+    except OSError:  # Still held by another program, or a second one within this second.
+        raise StoreStateUnavailable(StoreStateUnavailable.code) from None
+    _safe_log("store_primary_kept", status="kept")
+    return kept
+
+
+def _load_store_state(waits: Sequence[float] = ()) -> None:
+    """``waits``: the pauses before state.json is read again while another program, such as a virus scan, holds it."""
     global _store_state_error_code
     root = _state_root()
     if root is None:
         return
+    was_closed = _store_state_error_code is not None
     recovered_from_backup = False
     try:
-        loaded = _read_store_state(root / "state.json")
+        for wait in (*waits, None):
+            try:
+                loaded = _read_store_state(root / "state.json")
+                break
+            except FileNotFoundError:
+                raise
+            except OSError:
+                if wait is None:
+                    raise
+                time.sleep(wait)
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as primary_error:
         try:
             loaded = _read_store_state(root / "state.json.bak")
@@ -1514,10 +1547,20 @@ def _load_store_state() -> None:
             _store_state_error_code = StoreStateUnavailable.code
             return
     _store_state_error_code = None
+    global _store_file_read
+    _store_file_read = not recovered_from_backup
+    if _store_file_read:  # Before the first save: on a full disk this is the room it needs.
+        _clear_store_leftovers(root)
     needs_persist = False
     for name in ("letters", "legacy_letters", "midi_jobs", "personal_chats", "calls"):
         value = loaded.get(name)
         if isinstance(value, list) and all(isinstance(item, dict) for item in value):
+            if name == "personal_chats" and was_closed:
+                # The chat service holds this very list, and may have added messages while the file was closed to us.
+                known = {item.get("letter_id") for item in value}
+                store.personal_chats[:] = [*value, *(item for item in store.personal_chats
+                                                     if item.get("letter_id") not in known)]
+                continue
             setattr(store, name, value)
             if name == "letters":
                 for item in value:
@@ -1553,16 +1596,60 @@ def _load_store_state() -> None:
     store.letter_maintenance = loaded.get("letter_maintenance", {})
     store.letter_trash = loaded.get("letter_trash", {})
     if needs_persist or recovered_from_backup:
+        state, kept = root / "state.json", None
         try:
+            if recovered_from_backup:
+                kept = _keep_unreadable_store(state)
             _persist_store_state()
         except StoreStateUnavailable:
+            if recovered_from_backup:  # The unreadable file stays where it is: closed until it can be replaced.
+                _store_state_error_code = StoreStateUnavailable.code
+            if kept is not None and not state.exists():
+                try:
+                    kept.rename(state)
+                except OSError:  # The next start reads the backup; the kept file is still there under its new name.
+                    _safe_log("store_primary_not_put_back", error_code=StoreStateUnavailable.code)
             _safe_log("store_primary_repair_failed", error_code=StoreStateUnavailable.code)
 
 
 _store_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="olivia-state-writer")
+_store_capture = threading.Lock()
+_store_texts = store_rows.RowTexts()
+_store_last_write = None
+_store_next_save = None
+_relationship_rows = store_rows.Follower()
+_telemetry_rows = store_rows.Follower()
+_STORE_BACKUP_BIG = 4 << 20
+_STORE_BACKUP_SECONDS = 60
+_store_backup_at = 0.0
 
 
-def _submit_store_state():
+_STORE_LEFTOVER = _re.compile(r"\.state\.json(?:\.bak)?\.[a-z0-9_]{8}\.tmp")
+_STORE_LEFTOVER_SECONDS = 10
+_store_file_read = False  # state.json itself was read. Until then a left copy may be the only one there is.
+
+
+def _clear_store_leftovers(root):
+    """A program that was killed in the middle of a save left its half-written copy behind, as big as the store itself.
+    Only files with exactly that name go, and only when nobody has written to them for some seconds: another Olivia
+    may be saving at this moment (Windows also refuses to delete a file that is open)."""
+    if root is None:
+        return
+    try:
+        names = [name for name in _os.listdir(root) if _STORE_LEFTOVER.fullmatch(name)]
+    except OSError:
+        return
+    for name in names:
+        try:
+            path = root / name
+            if path.is_file() and not path.is_symlink() and abs(time.time() - path.stat().st_mtime) > _STORE_LEFTOVER_SECONDS:
+                path.unlink()
+        except OSError:
+            continue
+
+
+def _submit_store_state(full=True):
+    global _store_state_error_code, _store_last_write
     _require_store_state_available()
     root = _state_root()
     if root is None:
@@ -1581,39 +1668,111 @@ def _submit_store_state():
     }
     # Capture mutable state on the caller thread as its JSON text (a deep copy of a heavy account's store took
     # longer than writing it); write the saves in submission order so a slow older one cannot overwrite a newer one.
-    return _store_writer.submit(_write_store_snapshot, root, json.dumps(payload, ensure_ascii=False, sort_keys=True))
+    with _store_capture:
+        try:
+            snapshot = _store_texts.snapshot(payload, full=full)
+        except UnicodeError:  # text that no file can hold
+            _store_state_error_code = _SaveFailed(StoreStateUnavailable.code)
+            raise StoreStateUnavailable(StoreStateUnavailable.code) from None
+        _store_last_write = _store_writer.submit(_write_store_snapshot, root, snapshot)
+        return _store_last_write
 
 
-def _write_store_snapshot(root, serialized):
+def _write_store_snapshot(root, snapshot):
     global _store_state_error_code
     try:
         root.mkdir(parents=True, exist_ok=True)
     except OSError:
-        _store_state_error_code = StoreStateUnavailable.code
+        _store_state_error_code = _SaveFailed(StoreStateUnavailable.code)
         raise StoreStateUnavailable(StoreStateUnavailable.code) from None
-    try:
-        _atomic_write_store_file(root / "state.json", serialized)
-    except StoreStateUnavailable:
-        _store_state_error_code = StoreStateUnavailable.code
-        raise
+    state, backup = root / "state.json", root / "state.json.bak"
+    serialized = None
+    if not snapshot.same(store_rows.saved(state)):  # A file that already holds exactly this is left alone.
+        serialized = snapshot.data()
+        try:
+            _atomic_write_store_file(state, serialized)
+        except StoreStateUnavailable:
+            _store_state_error_code = _SaveFailed(StoreStateUnavailable.code)
+            raise
+        store_rows.publish(state, snapshot)
     _store_state_error_code = None
-    payload = json.loads(serialized)  # the rows as saved, independent of the live store
+    _follow_saved_rows(root, snapshot)
+    if snapshot.same(store_rows.saved(backup)):
+        return
+    # A quick save of a big store leaves a recent backup as it is; every full save and the upkeep loop renew it.
+    serialized = snapshot.data() if serialized is None else serialized
+    if snapshot.full or len(serialized) < _STORE_BACKUP_BIG or _store_backup_due():
+        try:
+            _write_store_backup(backup, snapshot, serialized)
+        except StoreStateUnavailable:
+            _safe_log("store_backup_failed", error_code=StoreStateUnavailable.code)
+
+
+def _store_backup_due():
+    return time.monotonic() - _store_backup_at >= _STORE_BACKUP_SECONDS
+
+
+def _write_store_backup(backup, snapshot, serialized):
+    global _store_backup_at
+    _atomic_write_store_file(backup, serialized)
+    store_rows.publish(backup, snapshot)
+    _store_backup_at = time.monotonic()
+
+
+def _renew_store_backup(root):
+    """Bring the backup up to the last save. Runs in the writer thread, between two saves."""
+    snapshot, backup = store_rows.saved(root / "state.json"), root / "state.json.bak"
+    if snapshot is not None and _store_backup_due() and not snapshot.same(store_rows.saved(backup)):
+        _write_store_backup(backup, snapshot, snapshot.data())
+
+
+async def _store_upkeep_loop(interval=60.0):
+    """Without a new message: repeat a save that failed (and start the media jobs that waited for it), read a file again
+    that could not be read at the start, and renew a backup the last quick save left behind. When none is due nothing is
+    read or written. A disk that keeps refusing is asked less and less often."""
+    delay, cleared = interval, False
+    while True:
+        await asyncio.sleep(delay)
+        root = _state_root()
+        if root is None:
+            continue
+        if not cleared and _store_file_read:
+            # Once more after the start: a program restarted right after it was killed left a fresh one.
+            cleared = True
+            await asyncio.wrap_future(_store_writer.submit(_clear_store_leftovers, root))
+        try:
+            if isinstance(_store_state_error_code, _SaveFailed):
+                await _persist_store_state_async()
+            elif _store_state_error_code is not None:
+                _load_store_state()
+                _require_store_state_available()
+            await asyncio.wrap_future(_store_writer.submit(_renew_store_backup, root))
+            _resume_media_after_save()
+            delay = interval
+        except Exception as exc:  # noqa: BLE001 - whatever goes wrong, the next round must still come
+            _safe_log("store_upkeep_failed", error_code=_diagnostic_code("STORE_UPKEEP", exc))
+            delay = min(delay * 2, 1800.0)
+
+
+def _follow_saved_rows(root, snapshot):
+    """Work on the rows as saved, independent of the live store: only those that changed since it last succeeded."""
     committer = globals().get('private_world_relationship_committer')
     if committer is not None and root == _state_root():
         try:
             from runtime.relationship_moments import sync_messages
             from runtime.relationship_batch import BatchQueue
-            rows = [*payload.get('letters', []), *payload.get('personal_chats', [])]
-            sync_messages(committer.ledger, rows)
-            BatchQueue(committer.ledger._database_path).sync(rows, datetime.now(timezone.utc))
+            path = committer.ledger._database_path
+            rows = _relationship_rows.changed(snapshot, (id(committer), str(path)))
+            identities = snapshot.letter_ids()
+            sync_messages(committer.ledger, rows, identities)
+            BatchQueue(path).sync(rows, datetime.now(timezone.utc), identities)
+            _relationship_rows.done(snapshot)
         except (OSError, sqlite3.Error, RuntimeError):
             _safe_log('relationship_cleanup_deferred')
-    from runtime.diagnostics.reply_telemetry import observe_rows
-    observe_rows([*payload.get('letters', []), *payload.get('personal_chats', [])])
-    try:
-        _atomic_write_store_file(root / "state.json.bak", serialized)
-    except StoreStateUnavailable:
-        _safe_log("store_backup_failed", error_code=StoreStateUnavailable.code)
+    from runtime.diagnostics import reply_telemetry
+    observer = reply_telemetry.observer()
+    if observer is not None and reply_telemetry.observe_rows(_telemetry_rows.changed(snapshot, observer)):
+        _telemetry_rows.done(snapshot)
 
 
 def _persist_store_state() -> None:
@@ -1622,16 +1781,56 @@ def _persist_store_state() -> None:
         future.result()
 
 
+class _NextSave:
+    """The save that follows the one being written: everyone who asks meanwhile waits for this same one."""
+
+    def __init__(self, loop):
+        self.loop, self.done, self.started = loop, loop.create_future(), False
+
+    def start(self):
+        self.started = True
+        try:
+            pending = _submit_store_state(full=False)
+        except Exception as exc:
+            self.done.set_exception(exc)
+            return
+        if pending is None:
+            self.done.set_result(None)
+            return
+        pending.add_done_callback(lambda written: self.loop.call_soon_threadsafe(self._finish, written))
+
+    def _finish(self, written):
+        if self.done.done():
+            return
+        if written.exception() is not None:
+            self.done.set_exception(written.exception())
+        else:
+            self.done.set_result(None)
+
+
 async def _persist_store_state_async() -> None:
-    pending = _submit_store_state()
-    if pending is None:
+    global _store_next_save
+    _require_store_state_available()
+    if _state_root() is None:
         return
-    future = asyncio.wrap_future(pending)
+    loop = asyncio.get_running_loop()
+    save = _store_next_save
+    if save is None or save.started or save.loop is not loop:
+        save = _store_next_save = _NextSave(loop)
+        writing = _store_last_write
+        if writing is None or writing.done():
+            save.start()
+        else:  # captured once that write is over, so it holds the change of everyone waiting for it
+            writing.add_done_callback(lambda _: loop.call_soon_threadsafe(save.start))
     try:
-        await asyncio.shield(future)
+        await asyncio.shield(save.done)
     except asyncio.CancelledError:
-        # A cancelled handler must not abandon a pending SENDING reservation.
-        await asyncio.shield(future)
+        # A cancelled handler must not abandon a pending SENDING reservation. A save that fails now must not
+        # take the place of the cancellation: the task would go on, and closing the client would wait for it.
+        try:
+            await asyncio.shield(save.done)
+        except Exception:  # noqa: BLE001 - the save reported it itself
+            pass
         raise
 
 
@@ -2129,7 +2328,7 @@ async def _migrate_official_history(
     )
 # A file-only Mem0 profile owns the same canonical state root on restart; load
 # only after the validated conversation adapter has selected that root.
-_load_store_state()
+_load_store_state(waits=(0.1, 0.2, 0.4, 0.8, 1.5))
 emotion_triage = LetterEmotionTriage(letters_adapter.gateway)
 media_semaphore = asyncio.Semaphore(1)
 # Remote video waits own a separate lane; GPU exclusivity stays on the server.
@@ -2142,8 +2341,39 @@ reply_jobs: dict[str, asyncio.Task] = {}
 media_jobs: dict[str, asyncio.Task] = {}
 
 
+_media_waits_for_save = False
+
+
 def _persist_media_state() -> None:
     _persist_store_state()
+
+
+def _persist_media_state_or_later(save=None) -> bool:
+    """For a result that is already made: it is shown and kept even while the disk refuses, and the upkeep
+    loop saves it. ``_persist_media_state`` raises and belongs before an order. Returns whether it is saved already."""
+    global _media_waits_for_save
+    try:
+        (save or _persist_media_state)()
+        return True
+    except (OSError, StoreStateUnavailable):
+        _media_waits_for_save = True
+        _safe_log("media_state_saved_later", error_code=StoreStateUnavailable.code)
+        return False
+
+
+def _resume_media_after_save() -> None:
+    """The file can be written again: start the media jobs that waited for it, tell the world about finished ones."""
+    global _media_waits_for_save
+    if not _media_waits_for_save:
+        return
+    _media_waits_for_save = False
+    _schedule_pending_media_jobs()
+    from runtime.image_reply import schedule as schedule_image
+    for letter in store.letters:
+        if letter.get('media_world_status') == 'PENDING':
+            _sync_media_delivery_world(letter)
+        if letter.get('letter_status') == 'COMPLETED' and letter.get('image_status') == 'PLANNING':
+            schedule_image(sys.modules[__name__], letter)
 
 
 async def _voice_plan_for_letter(
@@ -2499,7 +2729,13 @@ async def handler(request: web.Request):
                 ),
             )
         except StoreStateUnavailable:
-            _load_store_state()
+            # Only a file that could not be read is read again. After a save that failed, memory is ahead of the file
+            # (chat messages, finished replies) and running work holds its lists and rows: reading the file again
+            # would drop them. So a route that ends here has taken back its own change and ordered nothing; one whose
+            # change had already happened elsewhere (an order placed, a letter sent) answers normally instead, and the
+            # upkeep loop saves it. A finished call is the exception: it is kept and reported once more by its page.
+            if _store_state_error_code is not None and not isinstance(_store_state_error_code, _SaveFailed):
+                _load_store_state()
             _safe_log(
                 "route_failure",
                 method=method,
@@ -3850,7 +4086,7 @@ async def _proactive_complete(intent: dict, *, planning: bool, turn: dict, mode:
     scope = GatewayRequestScope.PROACTIVE_PLANNING if planning else GatewayRequestScope.BACKGROUND_REASONING
     result = await asyncio.wait_for(gateway.complete_scoped(
         messages, request_id=request_id,
-        scope=scope), timeout=gateway.timeout_seconds_for_scope(scope, default=180))
+        scope=scope), timeout=gateway_timeout(gateway, gateway.timeout_seconds_for_scope(scope, default=180)))
     text = result.text.strip()
     if not text or len(text) > 10000 or '<think' in text.lower() or '</think' in text.lower():
         raise ValueError('PROACTIVE_RESPONSE_INVALID')
@@ -4082,7 +4318,7 @@ async def _attach_task_video(letter, task_id) -> list:
     _record_published_media(letter, reply_text=letter.get('reply_text', ''),
                             delivery_id=letter.get('private_world_delivery_id', ''),
                             path=output, components=('music',), presentation='video')
-    _persist_media_state()
+    _persist_media_state_or_later()
     return []
 
 
@@ -4122,7 +4358,7 @@ async def _attach_task_song(letter, task_id) -> list:
     _record_published_media(letter, reply_text=letter.get('reply_text', ''),
                             delivery_id=letter.get('private_world_delivery_id', ''),
                             path=output, components=('music',), presentation='audio')
-    _persist_media_state()
+    _persist_media_state_or_later()
     return []
 
 
@@ -4427,22 +4663,25 @@ _diary_offered_cache: dict[str, object] = {"at": 0.0, "ids": None}
 
 
 async def _diary_offered_models():
-    """The model names the relay offers this account, or None when they cannot be read now. Asked at most every ten
-    minutes, and only when a writer's unusable reply makes the diary look for another writer."""
+    """The model names the relay offers this account, or None when they were never read. Asked at most every ten
+    minutes, and only when a writer's unusable reply makes the diary look for another writer. One failed read is
+    repeated, and an older list is better than none: without a list the day goes back to the writer that just failed."""
     cached = _diary_offered_cache
     if cached["ids"] is not None and time.monotonic() - float(cached["at"]) < 600:
         return cached["ids"]
-    try:
-        from runtime import cloud_events
-        result = await cloud_events.request("GET", "/models")
-    except Exception:
-        return None
-    rows = result.get("data") if isinstance(result, dict) else None
-    if not isinstance(rows, list):
-        return None
-    ids = frozenset(item["id"] for item in rows if isinstance(item, dict) and isinstance(item.get("id"), str))
-    cached.update(at=time.monotonic(), ids=ids)
-    return ids
+    from runtime import cloud_events
+    for _ in range(2):
+        try:
+            result = await cloud_events.request("GET", "/models")
+        except Exception:
+            continue
+        rows = result.get("data") if isinstance(result, dict) else None
+        if isinstance(rows, list):
+            ids = frozenset(item["id"] for item in rows if isinstance(item, dict) and isinstance(item.get("id"), str))
+            cached.update(at=time.monotonic(), ids=ids)
+            return ids
+        break
+    return cached["ids"]
 
 
 def _diary_failure_fields(exc) -> dict[str, object]:
@@ -5411,8 +5650,15 @@ async def route(
         if row is None: return err(404, 'IMAGE_NOT_FOUND', {})
         from original_client_letter_contract import _published
         if not _published(row, now=None): return err(409, 'IMAGE_NOT_PUBLISHED', {})
+        before = {key: row[key] for key in ('image_delivery_status', 'image_world_status') if key in row}
         row.update(image_delivery_status='DELIVERED', image_world_status='PENDING')
-        _persist_store_state()
+        try:
+            _persist_store_state()
+        except BaseException:
+            for key in ('image_delivery_status', 'image_world_status'):
+                row.pop(key, None)
+            row.update(before)
+            raise
         from runtime.image_understanding import commit_image_memory
         import sys
         await commit_image_memory(sys.modules[__name__], row)
@@ -5434,7 +5680,10 @@ async def route(
             else:
                 return err(405,'METHOD_NOT_ALLOWED',{})
             from runtime.image_assets import save_wardrobe_catalog
-            await asyncio.to_thread(save_wardrobe_catalog, _local_data_root(), result)
+            try:
+                await asyncio.to_thread(save_wardrobe_catalog, _local_data_root(), result)
+            except OSError:  # The cloud has done what was asked; its picture list is saved on the next visit.
+                _safe_log('wardrobe_catalog_not_saved')
             if diary_store is not None:
                 try:
                     diary_store.remember_wardrobe(result, datetime.now(timezone.utc))
@@ -5547,7 +5796,8 @@ async def route(
                     raise ValueError('RELATIONSHIP_REQUEST_INVALID')
                 relationship_lite.change_route(relationship_lite.ledger(server), body['route'], body['version'])
                 _refresh_contact_relationship_projection()
-                await _persist_store_state_async()
+                # The route is changed in its own ledger; the rows only repeat it.
+                await store_rows.or_later(_persist_store_state_async)
                 return ok(relationship_lite.details(server))
             return err(405, 'METHOD_NOT_ALLOWED', {})
         except ValueError as exc:
@@ -5922,15 +6172,19 @@ async def route(
         from original_client_letter_contract import _published
         reply_published = _published(l, now=None)
         if scope == "current" and not l.get("read_only") and reply_published:
-            proactive_unread = l.get('origin') == 'proactive' and not l.get('is_read', 0)
-            l["is_read"] = 1
             # A repaired date is a display projection, not the mutable store row.
             original = next((row for row in store.letters if row.get('letter_id') == lid), None)
+            unread = not (l if original is None else original).get('is_read', 0)
+            l["is_read"] = 1
             if original is not None:
                 original['is_read'] = 1
-            if proactive_unread:
-                _persist_store_state()
-                _refresh_proactive_context()
+            if unread:  # Nothing else may be saved before the app is closed, and the letter would be new again.
+                try:
+                    await _persist_store_state_async()
+                except StoreStateUnavailable:  # The letter opens all the same; the upkeep loop saves the mark.
+                    _safe_log('letter_read_mark_not_saved', error_code=StoreStateUnavailable.code)
+                if l.get('origin') == 'proactive':
+                    _refresh_proactive_context()
         reply_text = l.get("reply_text", "") if reply_published else ""
         from runtime.reply.letter_presentation import envelope_parts as _saved_letter_parts
         reply_text = (_saved_letter_parts(reply_text) or (reply_text,))[0]  # a saved JSON-wrapped letter shows its text
@@ -6420,7 +6674,7 @@ async def route(
         replacement_id = retried.get("data", {}).get("letter_id")
         if isinstance(replacement_id, str) and replacement_id != lid:
             original["superseded_by"] = replacement_id
-            _persist_store_state()
+            await store_rows.or_later(_persist_store_state)  # The new letter is saved and on its way already.
         return retried
     if p == "/toy/letter/share":
         return not_implemented("LETTER_SHARE_NOT_IMPLEMENTED")
@@ -6529,8 +6783,8 @@ def _record_published_media(letter: dict, *, reply_text: str, delivery_id: str,
     letter['media_world_status'] = 'PENDING'
     # Persist the playable letter and its receipt before publishing world facts.
     # A crash after this point can replay the same idempotent events on startup.
-    _persist_media_state()
-    _sync_media_delivery_world(letter)
+    if _persist_media_state_or_later():
+        _sync_media_delivery_world(letter)
     from runtime.private_world.plan_closure import schedule_settle
     schedule_settle(sys.modules[__name__], letter)
 
@@ -6558,7 +6812,14 @@ async def _render_media_job(letter_id: str, content: str, reply_text: str, reply
         if not still_current():
             return
         letter["media_status"] = "PROCESSING"
-        _persist_media_state()
+        try:
+            _persist_media_state()
+        except (OSError, StoreStateUnavailable):
+            # Nothing is ordered yet. It waits as before and is started again once the file can be written.
+            global _media_waits_for_save
+            letter["media_status"] = "PENDING"
+            _media_waits_for_save = True
+            return
         music_environment = dict(_os.environ)
         if letter.get('material', {}).get('original_output'):
             from runtime.media.music_options import validate
@@ -6570,7 +6831,7 @@ async def _render_media_job(letter_id: str, content: str, reply_text: str, reply
             letter["media_status"] = "UNAVAILABLE"
             letter["media_error_code"] = "MEDIA_PROVIDER_UNAVAILABLE"
             letter["media_retryable"] = True
-            _persist_media_state()
+            _persist_media_state_or_later()
             return
         output_path = output_dir / f"{letter_id}.mp4"
         video_enabled = letter.get("reply_video_enabled", reply_mode != "voice_reply") is True
@@ -6608,12 +6869,12 @@ async def _render_media_job(letter_id: str, content: str, reply_text: str, reply
                         return
                     letter["reply_audio_url"] = f"http://127.0.0.1:{PORT}/toy/media/{audio_path.name}"
                     letter["reply_audio_duration"] = metadata["duration_seconds"]
-                    _persist_media_state()
+                    _persist_media_state_or_later()
                 if reply_mode == "voice_reply":
                     letter.update(media_status="COMPLETED", media_error_code=None, media_retryable=False)
                     _record_published_media(letter, reply_text=reply_text, delivery_id=delivery_id,
                         path=audio_path, components=('speech',), presentation='audio')
-                    _persist_media_state()
+                    _persist_media_state_or_later()
                     return
             if reply_mode == ReplyMode.SPOKEN_VIDEO.value:
 
@@ -6739,7 +7000,7 @@ async def _render_media_job(letter_id: str, content: str, reply_text: str, reply
                 + (('cover',) if letter.get('music_provider') == 'ace_step_xl_cover' else ('music',)))
             _record_published_media(letter, reply_text=reply_text, delivery_id=delivery_id,
                 path=output_path, components=components, presentation='video' if video_enabled else 'audio')
-            _persist_media_state()
+            _persist_media_state_or_later()
         except (
             CloudError,
             ReplyMediaError,
@@ -6769,14 +7030,14 @@ async def _render_media_job(letter_id: str, content: str, reply_text: str, reply
             if reply_mode == 'voice_song_video' and letter.get('reply_audio_url'):
                 _record_published_media(letter, reply_text=reply_text, delivery_id=delivery_id,
                     path=output_dir / f'{letter_id}-speech.wav', components=('speech',), presentation='audio')
-            _persist_media_state()
+            _persist_media_state_or_later()
 
         except Exception as exc:
             # A background worker must never leave a completed text reply stuck processing.
             if still_current():
                 _record_media_job_failure(exc, stage, environment)
                 letter.update(media_status="UNAVAILABLE", media_error_code="MEDIA_PROVIDER_UNAVAILABLE", media_retryable=True)
-                _persist_media_state()
+                _persist_media_state_or_later()
 
 
 def _schedule_media_job(letter_id: str, content: str, reply_text: str, reply_mode: str) -> None:
@@ -7055,6 +7316,9 @@ async def _start_reply_tasks(_app: web.Application) -> None:
     trash_task = asyncio.create_task(_letter_trash_loop())
     media_tasks.add(trash_task)
     trash_task.add_done_callback(media_tasks.discard)
+    upkeep_task = asyncio.create_task(_store_upkeep_loop())
+    media_tasks.add(upkeep_task)
+    upkeep_task.add_done_callback(media_tasks.discard)
     global _proactive_task, _visit_task, _contact_task
     if _refresh_contact_relationship_projection():
         try:
@@ -7224,6 +7488,12 @@ async def _stop_reply_tasks(_app: web.Application) -> None:
     media_tasks.clear()
     reply_jobs.clear()
     media_jobs.clear()
+    # The last quick save took old rows on trust, or the last save failed: write every row out once.
+    if _store_texts.unchecked or isinstance(_store_state_error_code, _SaveFailed):
+        try:
+            _persist_store_state()
+        except StoreStateUnavailable:
+            _safe_log("store_final_save_failed", error_code=StoreStateUnavailable.code)
     # Every task that could still use them has stopped: close the kept-alive relay connections.
     from runtime import relay_session
     from runtime.reply.jev_http import close_idle_connections
@@ -7846,9 +8116,10 @@ async def _generate_reply_billed(letter_id, content, *, idempotency_key=None):
     letter["reply_signature"] = getattr(result, "signature", None)
     letter["letter_status"] = "COMPLETED"
     _mark_superseded_failed_retries()
-    _persist_store_state()
+    # The letter is written: what he asked for with it is made even on a full disk.
+    _persist_media_state_or_later(_persist_store_state)
     private_world_committed = _commit_private_world_letter(letter)
-    _persist_store_state()
+    _persist_media_state_or_later(_persist_store_state)
     if private_world_committed:
         _schedule_private_world_candidate(letter, content, result.text)
     _schedule_daily_life_exchange(letter)
@@ -7859,7 +8130,7 @@ async def _generate_reply_billed(letter_id, content, *, idempotency_key=None):
         "voice_reply", "singing_video", "voice_song_video",
     }:
         letter["media_status"] = "PENDING"
-        _persist_media_state()
+        _persist_media_state_or_later()
         _schedule_media_job(letter_id, content, result.text, exact_mode)
 
     letters_adapter.remember_conversation(content, result.text)

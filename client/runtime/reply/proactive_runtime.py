@@ -136,8 +136,9 @@ def live_state(server, *, channel, now, exclude_id=None, appointment_due=False):
     try:
         profile = live_profile(server, now.timestamp())
         snapshot = server.daily_life_runtime.store.snapshot(now)
-        rows = deepcopy([r for r in [*server.store.letters, *server.store.personal_chats]
-                         if exclude_id is None or r.get('letter_id') != exclude_id])
+        # Read only: a copy of each row's fields is enough. A deep copy of a long record took seconds.
+        rows = [dict(r) for r in [*server.store.letters, *server.store.personal_chats]
+                if exclude_id is None or r.get('letter_id') != exclude_id]
         gates = contact_gates(rows, now=now, profile=profile, channel=channel, appointment_due=appointment_due)
         from runtime.personal_chat.contact_activity import cross_channel_reason
         cross = cross_channel_reason(server, channel=channel, now=now.timestamp(), profile=profile, exclude_id=exclude_id)

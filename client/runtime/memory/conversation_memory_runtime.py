@@ -257,7 +257,7 @@ class ConversationMemoryRuntime:
     def _run(self) -> None:
         while not self._stop_event.is_set():
             try:
-                scan = asyncio.run(self.outbox.scan_once())
+                scan = asyncio.run(self.outbox.poll())
                 if scan.status != "unavailable":
                     self._refresh_reply_provider()
                 else:
