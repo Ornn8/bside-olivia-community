@@ -275,7 +275,7 @@ class CanonicalMemoryOutbox:
 
     async def poll(self) -> OutboxScanResult:
         """The background loop's scan. While the saved store is the one the last scan finished with, there is
-        nothing new to find: a long history is not gone through again every few seconds."""
+        nothing new to find: a long record is not gone through again every few seconds."""
         quiet = self._quiet
         if (quiet is not None and time.monotonic() - quiet[2] < QUIET_SECONDS
                 and store_rows.signature(self.state_path) == quiet[0]):

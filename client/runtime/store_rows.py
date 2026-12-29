@@ -1,6 +1,6 @@
 """The saved store (state.json) as one piece of JSON text per letter or chat row.
 
-An account with a long history (3,000+ chats, 45 MB) spent most of its time turning the same finished
+An account with a long record (3,000+ chats, 45 MB) spent most of its time turning the same finished
 rows into text and back: on every save, and again in the memory outbox every few seconds. A row's text
 is kept here and used again while the row is the same, and readers of the saved file get the row texts
 of the last save, so they only parse the rows that changed. The file itself is byte for byte what
@@ -52,7 +52,7 @@ class Snapshot:
 
 
 class RowTexts:
-    """Turns the live store into a Snapshot. The caller holds a lock: saves come from more than one thread."""
+    """Turns the live store into the text to save. The caller holds a lock: saves come from more than one thread."""
 
     def __init__(self):
         self._kept = {}        # key -> (shallow copy of the row, its text, may a quick save use it again)
@@ -146,7 +146,7 @@ def signature(path):
     return found.st_mtime_ns, found.st_size, found.st_ino
 
 
-_saved = {}     # path -> (signature, Snapshot) of the files as this process last wrote them
+_saved = {}     # path -> (signature, saved state) of the files as this process last wrote them
 
 
 def _name(path):
@@ -158,6 +158,6 @@ def publish(path, snapshot):
 
 
 def saved(path):
-    """The Snapshot this file holds, or None when this process did not write the file as it is now."""
+    """The saved state this file holds, or None when this process did not write the file as it is now."""
     version, snapshot = _saved.get(_name(path), (None, None))
     return snapshot if version is not None and signature(path) == version else None
