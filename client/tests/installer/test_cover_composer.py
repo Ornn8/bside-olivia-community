@@ -130,7 +130,9 @@ window.fetch=async(url,request)=>{
  releaseUpload();await pending;holdUpload=false;
  config=await prepare();check(config.data.material.image_ids.length===1,'uploaded picture sent');
  await wait(600);check(state.images.length===1,'kept while the send is under way');
- input.value='';await wait(600);check(state.images.length===0,'gone once the dialog empties its draft');
+ input.value='';await wait(300);check(state.images.length===1,'kept until the server accepts the send');
+ for(const fn of (Array.isArray(config.transformResponse)?config.transformResponse:[]))fn.call(config,{code:0,data:{letter_id:'sent-pic'}},{},200);
+ check(state.images.length===0,'gone once the server accepts the letter');
  input.value='另一封信';await choose('h.png');document.getElementById('clear').click();
  check(state.images.length===0,'clear empties the pictures too');
  document.getElementById('acceptance').textContent='PASS';
@@ -292,6 +294,29 @@ const rebuildComposer = (value) => {
   nextSend.disabled = !nextInput.value.trim();
   mountCoverComposer(nextInput);
   return {input: nextInput, send: nextSend, state: composerCovers.get(nextInput)};
+};
+const axiosDefaultTransform = (data) => {
+  if (typeof data === 'string') {
+    try { return JSON.parse(data); } catch (_) { return data; }
+  }
+  return data;
+};
+const prepareAxiosSend = (el) => window.__oliviaPrepareLetterRoute({
+  url: '/toy/letter/send',
+  data: {content: el.value},
+  transformResponse: [axiosDefaultTransform],
+});
+const deliverAxiosResponse = (config, status, payload) => {
+  const fns = Array.isArray(config.transformResponse)
+    ? config.transformResponse
+    : typeof config.transformResponse === 'function'
+      ? [config.transformResponse]
+      : [];
+  let data = typeof payload === 'string' ? payload : JSON.stringify(payload);
+  for (const fn of fns) {
+    data = status === undefined ? fn.call(config, data, {}) : fn.call(config, data, {}, status);
+  }
+  return data;
 };
 '''
     document = document.replace('</script></html>', helpers + script + '\n</script></html>')
@@ -494,8 +519,9 @@ def test_cover_send_success_clears_song_and_lyrics_for_next_letter(tmp_path):
   document.querySelector('[aria-label="翻唱歌词"]').value = '第一封歌词';
   document.querySelector('[aria-label="编曲风格"]').value = '弦乐';
   document.querySelector('.olivia-compose-cover .olivia-cover-options button:last-child').click();
-  const c1 = await send(input);
+  const c1 = await prepareAxiosSend(input);
   check(c1.data.material.cover_source_id === 'a'.repeat(32) && c1.data.material.cover_output === 'video', 'first cover sent');
+  deliverAxiosResponse(c1, 200, {code: 0, data: {letter_id: 'cover-1', status: 'PENDING'}});
 
   const r2 = rebuildComposer('');
   check(r2.state.mode === 'letter' && r2.input.value === '', 'next letter starts clean on ordinary tab');
@@ -509,13 +535,12 @@ def test_cover_send_success_clears_song_and_lyrics_for_next_letter(tmp_path):
   check(document.querySelector('.olivia-compose-cover .olivia-cover-options button').getAttribute('aria-pressed') === 'true', 'output reset to audio');
   check(r2.send.disabled, 'empty cover cannot send');
 
-  // Path B: dialog stays open while native empties draft after successful send.
+  // Path B: dialog stays open while server accepts send.
   await chooseWav('稻香.wav');
   document.querySelector('[aria-label="翻唱歌词"]').value = '第二封歌词';
-  await send(r2.input);
-  r2.input.value = '';
-  await wait(450);
-  check(r2.state.material === null && r2.state.mode === 'letter', 'in-place draft clear resets cover state');
+  const c2 = await prepareAxiosSend(r2.input);
+  deliverAxiosResponse(c2, 200, {code: 0, data: {letter_id: 'cover-2', status: 'PENDING'}});
+  check(r2.state.material === null && r2.state.mode === 'letter', 'in-place server accept resets cover state');
   check(document.querySelector('[aria-label="翻唱歌词"]').value === '', 'in-place lyrics cleared');
   document.getElementById('acceptance').textContent = 'PASS';
 })().catch(e => document.getElementById('acceptance').textContent = 'FAIL:' + e.message);
@@ -689,7 +714,8 @@ def test_original_composer_draft_survives_rebuild(tmp_path):
   check(r3.state.mode === 'original', 'sing button returns to original');
   check(document.querySelector('.olivia-original-intent textarea').value === '秋天的晚风', 'intent still intact');
 
-  await send(r3.input);
+  const cOrig = await prepareAxiosSend(r3.input);
+  deliverAxiosResponse(cOrig, 200, {code: 0, data: {letter_id: 'orig-sent', status: 'PENDING'}});
   const r4 = rebuildComposer('');
   await wait(20);
   check(r4.state.mode === 'letter', 'clean next letter after original send');
@@ -836,13 +862,15 @@ def test_cover_placeholder_without_song_blocked_on_server_and_old_page(tmp_path,
         app = web.Application()
         app.router.add_route('*', '/{tail:.*}', server.handler)
         async with TestClient(TestServer(app)) as client:
-            ok_resp = await client.get(f'/toy/cover/source/{source_id}.wav')
+            confirm = {'X-Olivia-Companion-Action': 'confirmed'}
+            assert (await client.get(f'/toy/cover/source/{source_id}.wav')).status == 403
+            ok_resp = await client.get(f'/toy/cover/source/{source_id}.wav', headers=confirm)
             assert ok_resp.status == 200
             assert ok_resp.content_type == 'audio/wav'
             assert await ok_resp.read() == wav_path.read_bytes()
-            assert (await client.get('/toy/cover/source/' + ('d' * 32) + '.wav')).status == 404
-            assert (await client.get('/toy/cover/source/not-a-valid-id.wav')).status == 404
-            assert (await client.get('/toy/cover/source/' + source_id + '.mp3')).status == 404
+            assert (await client.get('/toy/cover/source/' + ('d' * 32) + '.wav', headers=confirm)).status == 404
+            assert (await client.get('/toy/cover/source/not-a-valid-id.wav', headers=confirm)).status == 404
+            assert (await client.get('/toy/cover/source/' + source_id + '.mp3', headers=confirm)).status == 404
         return previews_for_old_page
 
     previews_for_old_page = asyncio.run(scenario())
@@ -1043,3 +1071,578 @@ async function confirmAction() { assert.fail('missing cover resend must not conf
         path.write_text(script, encoding='utf-8')
         result = subprocess.run([node, str(path)], capture_output=True, text=True, timeout=15)
         assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize('case_name', [
+    'H1_switch_to_letter_during_send',
+    'H1b_switch_to_original_during_cover_send',
+    'H2_remount_during_inflight_send_then_success',
+    'H2b_click_letter_tab_within_250ms_of_success',
+    'H3_user_deletes_own_text_after_failed_send',
+    'H4_slow_send_over_120s',
+    'H5_fast_second_letter_under_250ms',
+])
+def test_audit_h1_to_h5_server_response_driven_send_cleanup(tmp_path, case_name):
+    _run_composer_script(tmp_path, f'const CASE = {case_name!r};\n' + r'''
+const origFetch = window.fetch;
+let imgSeq = 0, songSeq = 0;
+const picId = n => String(n).padStart(32, '0');
+window.fetch = async (url, req) => {
+  const path = new URL(url).pathname;
+  if (path === '/toy/cover/upload') {
+    songSeq++;
+    const hex = songSeq.toString(16).padStart(32, 'a');
+    return {ok: true, json: async () => ({code: 0, data: {source_id: hex, asr_available: true}})};
+  }
+  if (path === '/toy/cover/lyrics') {
+    return {ok: true, json: async () => ({code: 0, data: {lyrics: '识别歌词-' + songSeq, language: 'zh'}})};
+  }
+  if (path === '/toy/letter/image/upload') {
+    const id = picId(++imgSeq);
+    return {ok: true, json: async () => ({code: 0, data: {image_id: id, url: 'http://127.0.0.1:8899/toy/media/letter-image-' + id + '.png'}})};
+  }
+  return origFetch(url, req);
+};
+const origSetInterval = window.setInterval;
+let sendIntervalsCreated = 0;
+window.setInterval = (...args) => { sendIntervalsCreated++; return origSetInterval(...args); };
+
+(async () => {
+  const check = (ok, msg) => { if (!ok) throw Error(msg); };
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+  const choosePic = async (name) => {
+    const dt = new DataTransfer();
+    dt.items.add(new File([new Uint8Array(8)], name, {type: 'image/png'}));
+    const picInput = document.querySelector('.olivia-compose-grid>input[type=file]');
+    picInput.files = dt.files;
+    await picInput.onchange();
+  };
+  const singBtn = () => [...document.querySelectorAll('.olivia-compose-navigation button')].find(x => x.textContent === '演唱与翻唱');
+  let cur = {input, state: composerCovers.get(input)};
+
+  if (CASE === 'H1_switch_to_letter_during_send') {
+    cur.state.select('cover');
+    await chooseWav('粘歌测试1.wav');
+    document.querySelector('[aria-label="翻唱歌词"]').value = '不应残留的歌词1';
+    document.querySelector('.olivia-compose-cover .olivia-cover-options button:last-child').click();
+    const cfgH1 = await prepareAxiosSend(cur.input);
+    check(cfgH1.data.material.cover_source_id && cfgH1.data.material.cover_output === 'video', 'H1 prepared cover');
+    cur.state.select('letter');
+    const respH1 = deliverAxiosResponse(cfgH1, 200, {code: 0, data: {letter_id: 'h1', status: 'PENDING'}});
+    check(respH1 && respH1.code === 0 && respH1.data.letter_id === 'h1', 'H1 response untouched');
+    cur = rebuildComposer('');
+    check(cur.state.mode === 'letter' && cur.input.value === '', 'H1 next open stays on letter');
+    check(cur.state.material === null && cur.state.coverLyrics === '' && cur.state.output === 'audio', 'H1 cover cleared in store');
+    singBtn().click();
+    check(cur.state.mode === 'cover' && cur.state.material === null && document.querySelector('.olivia-cover-name').textContent === '未选择原曲', 'H1 sing tab has no leaked song');
+    cur.state.select('letter');
+    cur.input.value = '普通信H1';
+    const nextOrdinaryH1 = await prepareAxiosSend(cur.input);
+    check(!nextOrdinaryH1.data.material.cover_source_id && !nextOrdinaryH1.data.material.cover_output, 'H1 next ordinary letter has no cover');
+    deliverAxiosResponse(nextOrdinaryH1, 200, {code: 0, data: {letter_id: 'h1-ord'}});
+  } else if (CASE === 'H1b_switch_to_original_during_cover_send') {
+    cur = rebuildComposer('');
+    cur.state.select('cover');
+    await chooseWav('粘歌测试1b.wav');
+    document.querySelector('.olivia-compose-cover .olivia-cover-options button:last-child').click();
+    const cfgH1b = await prepareAxiosSend(cur.input);
+    cur.state.select('original');
+    deliverAxiosResponse(cfgH1b, 200, {code: 0, data: {letter_id: 'h1b'}});
+    cur = rebuildComposer('');
+    check(cur.state.mode === 'letter' && cur.input.value === '', 'H1b next open lands cleanly on letter without original auto-fill');
+    check(cur.state.material === null && cur.state.output === 'audio', 'H1b cover cleared');
+  } else if (CASE === 'H2_remount_during_inflight_send_then_success') {
+    cur = rebuildComposer('');
+    cur.state.select('cover');
+    await chooseWav('粘歌测试2.wav');
+    document.querySelector('[aria-label="翻唱歌词"]').value = '不应残留的歌词2';
+    document.querySelector('.olivia-compose-cover .olivia-cover-options button:last-child').click();
+    const cfgH2 = await prepareAxiosSend(cur.input);
+    const keepH2 = cur.input.value;
+    cur = rebuildComposer(keepH2);
+    check(cur.state.mode === 'cover' && cur.state.material?.filename === '粘歌测试2.wav', 'H2 kept while in flight across rebuild');
+    deliverAxiosResponse(cfgH2, 200, {code: 0, data: {letter_id: 'h2'}});
+    cur = rebuildComposer('');
+    check(cur.state.mode === 'letter' && cur.input.value === '', 'H2 cleared after in-flight rebuild + server accept');
+    check(cur.state.material === null && cur.state.coverLyrics === '' && cur.state.output === 'audio', 'H2 cover store clean');
+  } else if (CASE === 'H2b_click_letter_tab_within_250ms_of_success') {
+    cur = rebuildComposer('');
+    cur.state.select('cover');
+    await chooseWav('抢点普通信.wav');
+    document.querySelector('.olivia-compose-cover .olivia-cover-options button:last-child').click();
+    const cfgH2b = await prepareAxiosSend(cur.input);
+    await wait(20);
+    deliverAxiosResponse(cfgH2b, 200, {code: 0, data: {letter_id: 'h2b'}});
+    cur.input.value = '';
+    await wait(30);
+    cur.state.select('letter');
+    check(cur.state.material === null && cur.state.output === 'audio', 'H2b cover cleared immediately on server response');
+  } else if (CASE === 'H3_user_deletes_own_text_after_failed_send') {
+    cur = rebuildComposer('原本想写的话');
+    await choosePic('keep-me.png');
+    check(cur.state.images.length === 1, 'H3 pic uploaded');
+    const cfgH3Err = await prepareAxiosSend(cur.input);
+    deliverAxiosResponse(cfgH3Err, 409, {code: 409, message: 'LETTER_IN_PROGRESS', data: {error_code: 'LETTER_IN_PROGRESS'}});
+    cur.input.value = '';
+    await wait(350);
+    check(cur.state.images.length === 1, 'H3 409 failure + user clears text must keep picture');
+    cur.input.value = '再试一次断网';
+    await prepareAxiosSend(cur.input);
+    cur.input.value = '';
+    await wait(350);
+    check(cur.state.images.length === 1, 'H3 network failure + user clears text must keep picture');
+    cur.state.clearPictures();
+
+    cur.state.select('cover');
+    await chooseWav('失败保留.wav');
+    document.querySelector('[aria-label="翻唱歌词"]').value = '失败保留歌词';
+    document.querySelector('.olivia-compose-cover .olivia-cover-options button:last-child').click();
+    const cfgH3CoverErr = await prepareAxiosSend(cur.input);
+    deliverAxiosResponse(cfgH3CoverErr, 503, {code: 503, message: 'LLM_TIMEOUT', data: {error_code: 'LLM_TIMEOUT'}});
+    cur.input.value = '';
+    await wait(350);
+    check(cur.state.material?.filename === '失败保留.wav' && cur.state.coverLyrics === '失败保留歌词' && cur.state.output === 'video', 'H3 failed cover send retains song/lyrics/video');
+    cur.input.value = '请翻唱《失败保留》。';
+    const cfgH3Retry = await prepareAxiosSend(cur.input);
+    deliverAxiosResponse(cfgH3Retry, 200, {code: 0, data: {letter_id: 'h3-ok'}});
+    check(cur.state.material === null, 'H3 retry success clears cover');
+  } else if (CASE === 'H4_slow_send_over_120s') {
+    const origDateNow = Date.now;
+    let fakeOffset = 0;
+    Date.now = () => origDateNow() + fakeOffset;
+    try {
+      cur = rebuildComposer('');
+      cur.state.select('cover');
+      await chooseWav('慢寄测试.wav');
+      document.querySelector('.olivia-compose-cover .olivia-cover-options button:last-child').click();
+      const cfgH4 = await prepareAxiosSend(cur.input);
+      fakeOffset = 150000;
+      await wait(300);
+      deliverAxiosResponse(cfgH4, 200, {code: 0, data: {letter_id: 'h4'}});
+      cur.input.value = '';
+      await wait(300);
+      cur = rebuildComposer('');
+      check(cur.state.mode === 'letter' && cur.input.value === '', 'H4 slow send >120s clears cleanly');
+      check(cur.state.material === null && cur.state.output === 'audio', 'H4 slow send store clean');
+    } finally {
+      Date.now = origDateNow;
+    }
+  } else if (CASE === 'H5_fast_second_letter_under_250ms') {
+    cur = rebuildComposer('第一封带图信');
+    await choosePic('fast1.png');
+    const cfgH5a = await prepareAxiosSend(cur.input);
+    check(cfgH5a.data.material.image_ids.length === 1, 'H5 first letter has 1 pic');
+    await wait(20);
+    deliverAxiosResponse(cfgH5a, 200, {code: 0, data: {letter_id: 'h5-1'}});
+    cur.input.value = '';
+    await wait(40);
+    cur.input.value = '第二封不想带图';
+    await wait(300);
+    const cfgH5b = await prepareAxiosSend(cur.input);
+    check(!cfgH5b.data.material.image_ids, 'H5 second letter carries no stale picture');
+    deliverAxiosResponse(cfgH5b, 200, {code: 0, data: {letter_id: 'h5-2'}});
+  }
+
+  // Zero polling timers created during any send, and detached audio clears src on rebuild.
+  check(sendIntervalsCreated === 0, 'no setInterval polling timer created during sends, got ' + sendIntervalsCreated);
+  const createdAudios = [];
+  const OrigAudio = window.Audio;
+  window.Audio = function(...args) { const a = new OrigAudio(...args); createdAudios.push(a); return a; };
+  try {
+    cur = rebuildComposer('');
+    cur.state.select('cover');
+    await chooseWav('清理音频.wav');
+    const firstAudio = createdAudios[createdAudios.length - 1];
+    const sharedUrl = cur.state.objectUrl;
+    check(firstAudio.getAttribute('src') === sharedUrl, 'mounted audio holds blob src');
+    cur = rebuildComposer(cur.input.value);
+    check(!firstAudio.getAttribute('src'), 'detached old audio cleared its src attribute');
+    check(cur.state.objectUrl === sharedUrl, 'shared objectUrl preserved for new view');
+  } finally {
+    window.Audio = OrigAudio;
+  }
+
+  document.getElementById('acceptance').textContent = 'PASS';
+})().catch(e => document.getElementById('acceptance').textContent = 'FAIL:' + e.message + ' ' + e.stack);
+''', name=f'audit-{case_name}.html', budget=4500)
+
+
+def test_inflight_send_snapshot_preserves_new_edits_and_song_swap(tmp_path):
+    _run_composer_script(tmp_path, r'''
+const origFetch = window.fetch;
+let songSeq = 0, imgSeq = 0, holdUpload = false, releaseUpload = null;
+const picId = n => String(n).padStart(32, '0');
+window.fetch = async (url, req) => {
+  const path = new URL(url).pathname;
+  if (path === '/toy/cover/upload') {
+    if (holdUpload) await new Promise(r => { releaseUpload = r; });
+    songSeq++;
+    const hex = String(songSeq).repeat(32).slice(0, 32);
+    return {ok: true, json: async () => ({code: 0, data: {source_id: hex, asr_available: true}})};
+  }
+  if (path === '/toy/cover/lyrics') {
+    const body = JSON.parse(req.body);
+    return {ok: true, json: async () => ({code: 0, data: {lyrics: '歌词-' + body.source_id.slice(0, 4), language: 'zh'}})};
+  }
+  if (path === '/toy/letter/image/upload') {
+    const id = picId(++imgSeq);
+    return {ok: true, json: async () => ({code: 0, data: {image_id: id, url: 'http://127.0.0.1:8899/toy/media/letter-image-' + id + '.png'}})};
+  }
+  return origFetch(url, req);
+};
+(async () => {
+  const check = (ok, msg) => { if (!ok) throw Error(msg); };
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+  const choosePic = async (name) => {
+    const dt = new DataTransfer();
+    dt.items.add(new File([new Uint8Array(8)], name, {type: 'image/png'}));
+    const picInput = document.querySelector('.olivia-compose-grid>input[type=file]');
+    picInput.files = dt.files;
+    await picInput.onchange();
+  };
+
+  // S1a: send cover 1, swap to cover 2 BEFORE server responds -> server accepts cover 1 -> cover 2 untouched!
+  let cur = {input, state: composerCovers.get(input)};
+  cur.state.select('cover');
+  await chooseWav('第一首.wav');
+  document.querySelector('[aria-label="翻唱歌词"]').value = '第一首手写词';
+  document.querySelector('[aria-label="编曲风格"]').value = '古风';
+  document.querySelector('.olivia-compose-cover .olivia-cover-options button:last-child').click();
+  const cfg1 = await prepareAxiosSend(cur.input);
+  check(cfg1.data.material.cover_source_id === '1'.repeat(32), 'S1a cover 1 source');
+
+  await chooseWav('第二首.wav');
+  document.querySelector('[aria-label="翻唱歌词"]').value = '第二首手写词';
+  check(cur.state.material.cover_source_id === '2'.repeat(32), 'S1a swapped to cover 2');
+
+  // Late response for cover 1 arrives (also test Axios 0.x 2-arg transformResponse with status=undefined):
+  deliverAxiosResponse(cfg1, undefined, {code: 0, data: {letter_id: 's1a-1'}});
+  check(cur.state.mode === 'cover', 'S1a stayed on cover tab for new song');
+  check(cur.state.material?.cover_source_id === '2'.repeat(32) && cur.state.material.filename === '第二首.wav', 'S1a cover 2 kept');
+  check(document.querySelector('.olivia-cover-name').textContent === '第二首.wav' && !document.querySelector('.olivia-compose-cover').hidden, 'S1a cover 2 visibly displayed');
+  check(document.querySelector('[aria-label="翻唱歌词"]').value === '第二首手写词', 'S1a cover 2 lyrics kept');
+  check(cur.state.output === 'video', 'S1a cover 2 video choice kept');
+  const cfg2 = await prepareAxiosSend(cur.input);
+  check(cfg2.data.content === '请翻唱《第二首》。' && cfg2.data.material.cover_source_id === '2'.repeat(32) && cfg2.data.material.cover_lyrics === '第二首手写词' && cfg2.data.material.cover_output === 'video', 'S1a cover 2 sends intact');
+
+  // S1b: cover 2 is in flight; user starts uploading cover 3 (in flight) when cover 2 reply arrives -> cover 3 upload untouched!
+  holdUpload = true;
+  const uploading3 = chooseWav('第三首.wav');
+  await wait(0);
+  check(cur.state.busy === true, 'S1b cover 3 uploading');
+  deliverAxiosResponse(cfg2, 200, {code: 0, data: {letter_id: 's1b-2'}});
+  check(cur.state.busy === true && cur.state.mode === 'cover', 'S1b cover 3 upload still active after cover 2 accepted');
+  holdUpload = false;
+  releaseUpload();
+  await uploading3;
+  check(cur.state.material?.cover_source_id === '3'.repeat(32) && cur.state.material.filename === '第三首.wav', 'S1b cover 3 finished intact');
+
+  // Visibility & tab invariant: cover 3 is saved, switching to letter or original NEVER attaches cover_source_id.
+  cur.state.select('letter');
+  cur.input.value = '普通信绝不带歌';
+  const ordWhileCoverSaved = await prepareAxiosSend(cur.input);
+  check(!ordWhileCoverSaved.data.material.cover_source_id && !ordWhileCoverSaved.data.material.cover_output, 'ordinary tab never attaches saved cover');
+  deliverAxiosResponse(ordWhileCoverSaved, 200, {code: 0, data: {letter_id: 'ord-saved'}});
+  check(cur.state.material?.cover_source_id === '3'.repeat(32), 'sending ordinary letter keeps saved cover draft');
+
+  cur.state.select('cover');
+  check(!document.querySelector('.olivia-compose-cover').hidden && document.querySelector('.olivia-cover-name').textContent === '第三首.wav', 'returning to cover visibly shows third song');
+  const cfg3 = await prepareAxiosSend(cur.input);
+  deliverAxiosResponse(cfg3, 200, {code: 0, data: {letter_id: 's1b-3'}});
+  check(cur.state.material === null && cur.state.mode === 'letter', 'cover 3 cleared cleanly');
+
+  // S2: ordinary letter 1 with pic1 in flight -> user writes letter 2 + uploads pic2 -> letter 1 accepted -> only pic1 removed!
+  cur = rebuildComposer('第一封普通信');
+  await choosePic('p1.png');
+  const cfgL1 = await prepareAxiosSend(cur.input);
+  const p1Id = cfgL1.data.material.image_ids[0];
+  cur.input.value = '第二封新写普通信';
+  cur.input.dispatchEvent(new Event('input', {bubbles: true}));
+  await choosePic('p2.png');
+  check(cur.state.images.length === 2, 'S2 has both pic1 and pic2 before letter 1 replies');
+  deliverAxiosResponse(cfgL1, 200, {code: 0, data: {letter_id: 'l1'}});
+  check(cur.state.images.length === 1 && cur.state.images[0].image_id !== p1Id, 'S2 removed only sent pic1, kept new pic2');
+  check(cur.input.value === '第二封新写普通信', 'S2 kept new ordinary text');
+  const cfgL2 = await prepareAxiosSend(cur.input);
+  check(JSON.stringify(cfgL2.data.material.image_ids) === JSON.stringify([cur.state.images[0].image_id]), 'S2 letter 2 carries only pic2');
+  deliverAxiosResponse(cfgL2, 200, {code: 0, data: {letter_id: 'l2'}});
+  check(cur.state.images.length === 0, 'S2 pic2 cleared after letter 2 accepted');
+
+  // S3: cover send in flight -> user switches to letter tab, writes new text + adds pic3 -> cover accepted -> new letter + pic3 untouched!
+  cur = rebuildComposer('');
+  cur.state.select('cover');
+  await chooseWav('第四首.wav');
+  const cfgC4 = await prepareAxiosSend(cur.input);
+  cur.state.select('letter');
+  cur.input.value = '趁翻唱寄出时写的新普通信';
+  cur.input.dispatchEvent(new Event('input', {bubbles: true}));
+  await choosePic('p3.png');
+  deliverAxiosResponse(cfgC4, 200, {code: 0, data: {letter_id: 'c4'}});
+  check(cur.state.material === null, 'S3 cover 4 cleared');
+  check(cur.state.mode === 'letter' && cur.input.value === '趁翻唱寄出时写的新普通信' && cur.state.images.length === 1, 'S3 new ordinary letter & pic3 untouched');
+  cur.state.clearPictures();
+
+  // S4: cover send in flight -> user switches to original tab and writes new original intent -> cover accepted -> new original draft untouched!
+  cur = rebuildComposer('');
+  cur.state.select('cover');
+  await chooseWav('第五首.wav');
+  const cfgC5 = await prepareAxiosSend(cur.input);
+  cur.state.select('original');
+  await wait(20);
+  const origIntent = document.querySelector('.olivia-original-intent textarea');
+  origIntent.value = '想听一首夏夜的歌';
+  origIntent.dispatchEvent(new Event('input'));
+  document.querySelector('.olivia-compose-original .olivia-cover-options button:last-child').click();
+  deliverAxiosResponse(cfgC5, 200, {code: 0, data: {letter_id: 'c5'}});
+  check(cur.state.material === null, 'S4 cover 5 cleared');
+  check(cur.state.mode === 'original' && origIntent.value === '想听一首夏夜的歌' && cur.state.originalOutput === 'video', 'S4 user original draft kept');
+
+  // Original send with no prior transformResponse on config (raw JSON string) also works:
+  const cfgOrigRaw = await window.__oliviaPrepareLetterRoute({url: '/toy/letter/send', data: {content: cur.input.value}});
+  const rawReturned = deliverAxiosResponse(cfgOrigRaw, 200, '{"code":0,"data":{"letter_id":"orig-raw"}}');
+  check(rawReturned === '{"code":0,"data":{"letter_id":"orig-raw"}}', 'raw string returned untouched when no prior transformResponse');
+  check(cur.state.mode === 'letter' && cur.state.originalIntent === '' && cur.state.originalOutput === 'audio', 'original draft cleared on raw JSON response');
+
+  // S1c: cover send in flight -> user edits lyrics for next song without swapping song yet -> server accepts -> old song cleared, new lyrics preserved, input emptied so user cannot send without picking a song.
+  cur = rebuildComposer('');
+  cur.state.select('cover');
+  await chooseWav('改词不换歌.wav');
+  document.querySelector('[aria-label="翻唱歌词"]').value = '旧词';
+  const cfgEditLyrics = await prepareAxiosSend(cur.input);
+  document.querySelector('[aria-label="翻唱歌词"]').value = '留给下一首的新词';
+  deliverAxiosResponse(cfgEditLyrics, 200, {code: 0, data: {letter_id: 's1c'}});
+  check(cur.state.material === null && cur.state.coverLyrics === '留给下一首的新词', 'S1c old song cleared while edited lyrics kept');
+  check(cur.state.mode === 'cover' && cur.input.value === '' && cur.send.disabled, 'S1c stays visible on cover with empty input until next song chosen');
+  document.getElementById('clear').click();
+
+  // H6: ordinary letter had orphan picture before switching to cover and sending cover -> picture cleared consistently with draft.
+  cur = rebuildComposer('先写的普通信');
+  await choosePic('orphan.png');
+  check(cur.state.images.length === 1, 'H6 orphan pic attached');
+  cur.state.select('cover');
+  await chooseWav('第六首.wav');
+  const cfgH6 = await prepareAxiosSend(cur.input);
+  deliverAxiosResponse(cfgH6, 200, {code: 0, data: {letter_id: 'h6'}});
+  cur = rebuildComposer('新的普通信');
+  check(cur.state.images.length === 0, 'H6 orphan pic cleared with abandoned draft when cover succeeded');
+  const cfgH6Next = await prepareAxiosSend(cur.input);
+  check(!cfgH6Next.data.material.image_ids, 'H6 next ordinary letter carries no orphan picture');
+
+  document.getElementById('acceptance').textContent = 'PASS';
+})().catch(e => document.getElementById('acceptance').textContent = 'FAIL:' + e.message + ' ' + e.stack);
+''', name='snapshot-inflight.html', budget=6000)
+
+
+def test_original_composer_inplace_reset_restores_saved_options(tmp_path):
+    _run_composer_script(tmp_path, r'''
+(async () => {
+  const check = (ok, msg) => { if (!ok) throw Error(msg); };
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+  const st = composerCovers.get(input);
+  st.select('original');
+  await wait(30);
+  check(document.querySelector('[name=caption]').value === '已保存默认风格', 'loaded saved user option');
+  document.querySelector('.olivia-original-intent textarea').value = '临时主题';
+  document.querySelector('.olivia-original-intent textarea').dispatchEvent(new Event('input'));
+  document.querySelector('[name=caption]').value = '本次临时风格';
+  document.querySelector('[name=caption]').dispatchEvent(new Event('input', {bubbles: true}));
+  const cfg = await prepareAxiosSend(input);
+  check(cfg.data.material.music_options.caption === '本次临时风格', 'sent temporary caption');
+  deliverAxiosResponse(cfg, 200, {code: 0, data: {letter_id: 'orig-saved'}});
+  check(st.mode === 'letter', 'returned to letter after send');
+  st.select('original');
+  await wait(20);
+  check(document.querySelector('[name=caption]').value === '已保存默认风格', 'in-place reset restored saved result.options instead of factory defaults');
+  document.getElementById('acceptance').textContent = 'PASS';
+})().catch(e => document.getElementById('acceptance').textContent = 'FAIL:' + e.message);
+''', name='original-saved-reset.html', prelude='''
+const routeRequest = (...args) => fixtureRouteRequest(...args);
+const requestSetup = async (path, body) => {
+  const res = await fixtureRequestSetup(path, body);
+  if (body?.action === 'music_settings_status') {
+    return {...res, options: {...res.defaults, caption: '已保存默认风格'}};
+  }
+  return res;
+};
+''')
+
+
+def test_cover_source_endpoint_access_control_and_path_strictness(tmp_path, monkeypatch):
+    import asyncio
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    import local_server as server
+
+    monkeypatch.setenv('OLIVIA_LOCAL_DATA_ROOT', str(tmp_path))
+    source_id = 'c' * 32
+    wav_path = tmp_path / 'cover-inputs' / source_id / 'source.wav'
+    _write_test_wav(wav_path)
+    (wav_path.parent / 'lyrics.private.json').write_text('{"lyrics":"secret"}', encoding='utf-8')
+    (tmp_path / 'secret.wav').write_bytes(b'SECRET')
+
+    async def scenario():
+        app = web.Application()
+        app.router.add_route('*', '/{tail:.*}', server.handler)
+        confirm = {'X-Olivia-Companion-Action': 'confirmed'}
+        async with TestClient(TestServer(app)) as client:
+            url = f'/toy/cover/source/{source_id}.wav'
+
+            # 1) Disallowed origins rejected even WITH confirm header (kills disabled Origin check).
+            for bad_origin in ('https://evil.example', 'null', 'http://127.0.0.1.evil.test'):
+                resp = await client.get(url, headers={**confirm, 'Origin': bad_origin})
+                assert resp.status == 403, (bad_origin, resp.status)
+                assert 'Access-Control-Allow-Origin' not in resp.headers
+                opt = await client.options(url, headers={'Origin': bad_origin})
+                assert opt.status == 403, ('OPTIONS', bad_origin, opt.status)
+
+            # 2) No Origin + not from local page (audio tag / no-cors / bare GET) rejected.
+            for bad_headers in (
+                {},
+                {'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'no-cors'},
+                {'Origin': 'https://olivia.local'},
+                {**confirm, 'Sec-Fetch-Site': 'cross-site'},
+                {**confirm, 'Sec-Fetch-Site': 'same-site'},
+                {**confirm, 'Sec-Fetch-Site': 'none'},
+                {**confirm, 'Referer': 'https://evil.example/page'},
+            ):
+                resp = await client.get(url, headers=bad_headers)
+                assert resp.status == 403, (bad_headers, resp.status)
+
+            # 3) CORS preflight allowed for trusted origin.
+            preflight = await client.options(url, headers={
+                'Origin': 'https://olivia.local',
+                'Access-Control-Request-Method': 'GET',
+                'Access-Control-Request-Headers': 'x-olivia-companion-action',
+            })
+            assert preflight.status == 204
+            assert preflight.headers.get('Access-Control-Allow-Origin') == 'https://olivia.local'
+            assert 'X-Olivia-Companion-Action' in preflight.headers.get('Access-Control-Allow-Headers', '')
+
+            # 4) Trusted frontend origin (including Chromium cross-site Sec-Fetch-Site from https://olivia.local) allowed.
+            trusted = await client.get(url, headers={
+                **confirm, 'Origin': 'https://olivia.local', 'Sec-Fetch-Site': 'cross-site',
+            })
+            assert trusted.status == 200
+            assert trusted.content_type == 'audio/wav'
+            assert trusted.headers.get('Cache-Control') == 'no-store'
+            assert trusted.headers.get('Cross-Origin-Resource-Policy') == 'same-origin'
+            assert trusted.headers.get('Access-Control-Allow-Origin') == 'https://olivia.local'
+            assert await trusted.read() == wav_path.read_bytes()
+
+            # 5) Same-origin loopback fetch (no Origin header) allowed with confirm header.
+            same_origin = await client.get(url, headers={**confirm, 'Sec-Fetch-Site': 'same-origin'})
+            assert same_origin.status == 200
+            assert same_origin.headers.get('Cross-Origin-Resource-Policy') == 'same-origin'
+            assert await same_origin.read() == wav_path.read_bytes()
+
+            # 6) HEAD allowed, POST rejected with 405.
+            head_resp = await client.head(url, headers={**confirm, 'Origin': 'http://127.0.0.1:8899'})
+            assert head_resp.status == 200
+            assert (await client.post(url, headers=confirm)).status == 405
+
+            # 7) Strict path matching: extra path segments, traversal, sibling files, bad IDs rejected.
+            for bad_path in (
+                f'/toy/cover/source/foo/bar/{source_id}.wav',
+                f'/toy/cover/source/sub/{source_id}.wav',
+                '/toy/cover/source/..%2F..%2Fsecret.wav',
+                f'/toy/cover/source/{source_id}/lyrics.private.json',
+                '/toy/cover/source/' + ('d' * 32) + '.wav',
+                '/toy/cover/source/' + ('C' * 32) + '.wav',
+                '/toy/cover/source/not-a-valid-id.wav',
+                f'/toy/cover/source/{source_id}.mp3',
+            ):
+                resp = await client.get(bad_path, headers=confirm)
+                assert resp.status == 404, (bad_path, resp.status)
+
+    asyncio.run(scenario())
+
+    # Frontend reloadAudio must include the X-Olivia-Companion-Action confirmation header.
+    _run_composer_script(tmp_path, r'''
+const origFetch = window.fetch;
+let capturedHeaders = null;
+window.fetch = async (url, req) => {
+  const path = new URL(url).pathname;
+  if (path.startsWith('/toy/cover/source/')) {
+    capturedHeaders = req?.headers || null;
+    return {ok: true, blob: async () => new Blob([makeWavBytes()], {type: 'audio/wav'})};
+  }
+  return origFetch(url, req);
+};
+(async () => {
+  const check = (ok, msg) => { if (!ok) throw Error(msg); };
+  const origPlay = HTMLMediaElement.prototype.play;
+  HTMLMediaElement.prototype.play = () => Promise.resolve();
+  try {
+    const st = composerCovers.get(input);
+    st.select('cover');
+    await chooseWav('回源头检查.wav');
+    st.objectUrl = null;
+    st.coverFile = null;
+    const r2 = rebuildComposer(input.value);
+    document.querySelector('.olivia-cover-play').click();
+    await new Promise(r => setTimeout(r, 30));
+    check(capturedHeaders && capturedHeaders['X-Olivia-Companion-Action'] === 'confirmed', 'reloadAudio sent confirmation header: ' + JSON.stringify(capturedHeaders));
+    check(r2.state.objectUrl?.startsWith('blob:'), 'reloadAudio succeeded');
+    document.getElementById('acceptance').textContent = 'PASS';
+  } finally {
+    HTMLMediaElement.prototype.play = origPlay;
+  }
+})().catch(e => document.getElementById('acceptance').textContent = 'FAIL:' + e.message);
+''', name='reload-audio-header.html')
+
+
+def test_empty_cover_source_id_and_null_material_resend_edge_cases(tmp_path, monkeypatch):
+    import asyncio
+    import local_server as server
+    from letter_triage import TriageResult
+    from runtime.video_reply_settings import VideoReplySettingsStore, REPLY_ROUTES
+
+    settings = VideoReplySettingsStore.initialize(tmp_path)
+    settings.mutate_tier('video_reply_setting:edge-cover', 'video')
+    monkeypatch.setattr(server, 'video_reply_settings_store', settings)
+    monkeypatch.setattr(server.store, 'letters', [])
+    monkeypatch.setattr(server.store, 'request_keys', {})
+    monkeypatch.setattr(server, '_reply_route_previews', {})
+    monkeypatch.setattr(server, '_persist_store_state', lambda: None)
+    monkeypatch.setattr(server, '_schedule_reply_job', lambda *a, **k: None)
+    monkeypatch.setattr(server, '_missing_memory_component', lambda: None)
+    monkeypatch.setattr(server, '_video_reply_dependencies_ready', lambda: True)
+    monkeypatch.setattr(server, '_route_readiness', lambda *a, **k: dict.fromkeys(REPLY_ROUTES, True))
+    monkeypatch.setenv('OLIVIA_LOCAL_DATA_ROOT', str(tmp_path))
+
+    classified = []
+    async def classify(content, routes):
+        classified.append(content)
+        return TriageResult('normal', 'text_letter', 'ordinary', 'completed', False)
+    monkeypatch.setattr(server, '_classify_managed_route', classify)
+
+    async def scenario():
+        # Empty cover_source_id must fail fast without calling the classifier.
+        for content in ('请翻唱《晴天》。', '普通文字'):
+            refused = await server.route(
+                'POST', '/toy/letter/send',
+                {'content': content, 'material': {'cover_source_id': ''}},
+                {}, defer_reply=True,
+            )
+            assert refused['code'] == 400, (content, refused)
+            assert refused['message'] == 'COVER_SOURCE_REQUIRED'
+        assert classified == [], f'empty cover_source_id should not classify: {classified}'
+
+        # Legacy failed letter with material=None must not crash route-preview or resend.
+        legacy = {
+            'letter_id': 'legacy-null-material',
+            'letter_status': 'FAILED',
+            'content': '旧信没有 material 字典',
+            'material': None,
+        }
+        monkeypatch.setattr(server.store, 'letters', [legacy])
+        preview = await server.route('POST', '/toy/letter/route-preview', {'letter_id': 'legacy-null-material'}, {})
+        assert preview['code'] == 0, preview
+        resent = await server.route(
+            'POST', '/toy/letter/resend',
+            {'letter_id': 'legacy-null-material', 'material': {'route_preview_token': preview['data']['token']}},
+            {}, defer_reply=True,
+        )
+        assert resent['code'] == 0, resent
+
+    asyncio.run(scenario())

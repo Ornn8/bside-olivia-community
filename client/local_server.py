@@ -2590,22 +2590,45 @@ async def handler(request: web.Request):
         except LocalSongError:
             return web.Response(status=404)
     if request.path.startswith("/toy/cover/source/"):
+        origin = request.headers.get("Origin", "")
+        if origin and not origin_allowed(origin):
+            return web.Response(status=403)
+        if request.method == "OPTIONS":
+            return web.Response(status=204, headers=CORS_HEADERS(request))
         if request.method not in {"GET", "HEAD"}:
             return web.Response(status=405)
-        if request.headers.get('Origin') and not origin_allowed(request.headers['Origin']):
+        if request.headers.get("X-Olivia-Companion-Action") != "confirmed":
             return web.Response(status=403)
+        fetch_site = request.headers.get("Sec-Fetch-Site", "").strip().lower()
+        if not origin and fetch_site and fetch_site != "same-origin":
+            return web.Response(status=403)
+        referer = request.headers.get("Referer", "")
+        if not origin and referer:
+            from urllib.parse import urlsplit
+            parsed_ref = urlsplit(referer)
+            ref_origin = f"{parsed_ref.scheme}://{parsed_ref.netloc}" if parsed_ref.scheme and parsed_ref.netloc else ""
+            if not origin_allowed(ref_origin):
+                return web.Response(status=403)
         from runtime.media.cover_upload import source_path
         root = _local_data_root()
         if root is None:
             return web.Response(status=503)
-        name = request.path.rsplit('/', 1)[-1]
-        if not name.endswith('.wav'):
+        name = request.path.removeprefix("/toy/cover/source/")
+        if "/" in name or "\\" in name or not name.endswith(".wav"):
             return web.Response(status=404)
         try:
-            target = source_path(root, name.removesuffix('.wav'))
+            target = source_path(root, name.removesuffix(".wav"))
         except ValueError:
             return web.Response(status=404)
-        return web.FileResponse(target, headers={"Content-Type": "audio/wav", "Cache-Control": "no-store", **CORS_HEADERS(request)})
+        return web.FileResponse(
+            target,
+            headers={
+                "Content-Type": "audio/wav",
+                "Cache-Control": "no-store",
+                "Cross-Origin-Resource-Policy": "same-origin",
+                **CORS_HEADERS(request),
+            },
+        )
     if request.path.startswith("/toy/media/"):
         return await _media_handler(request)
     path = request.path  # /toy/xxx
@@ -5962,11 +5985,12 @@ async def route(
             if original.get('letter_status') != 'FAILED':
                 return err(409, 'LETTER_RESEND_NOT_ALLOWED', {})
             resending_original = original
-            body = {**original.get('material', {}), 'content': original.get('content', '')}
+            original_material = original.get('material') if isinstance(original.get('material'), dict) else {}
+            body = {**original_material, 'content': original.get('content', '')}
         content = body.get("content")
         if not isinstance(content, str) or not content.strip() or len(content) > 10000:
             return err(400, "INVALID_CONTENT", {})
-        if body.get("cover_source_id") is None and (
+        if not body.get("cover_source_id") and (
             is_cover_composer_placeholder(content)
             or (resending_original is not None and resending_original.get("music_provider") == "ace_step_xl_cover")
         ):
@@ -6429,7 +6453,7 @@ async def route(
         if not isinstance(content, str) or not content.strip():
             return err(400, 'INVALID_CONTENT', {'status': 'FAILED', 'error_code': 'INVALID_CONTENT'})
         from runtime.ui_i18n import is_cover_composer_placeholder
-        if material.get("cover_source_id") is None and is_cover_composer_placeholder(content):
+        if not material.get("cover_source_id") and is_cover_composer_placeholder(content):
             return _cover_source_required_error()
         if material.get('original_output') is not None:
             try:
@@ -6537,7 +6561,7 @@ async def route(
         # Clients that have not upgraded still cannot silently bypass a disabled route.
         if route_decision is None and material.get('original_output'):
             route_decision = _original_request_route(material)
-        if route_decision is None and material.get('cover_source_id'):
+        if route_decision is None and material.get('cover_source_id') is not None:
             try:
                 route_decision = _cover_request_route(material)
             except ValueError as exc:
@@ -6711,7 +6735,7 @@ async def route(
             })
         from runtime.ui_i18n import is_cover_composer_placeholder
         original_material = original.get("material", {}) if isinstance(original.get("material"), dict) else {}
-        if original_material.get("cover_source_id") is None and (
+        if not original_material.get("cover_source_id") and (
             original.get("music_provider") == "ace_step_xl_cover"
             or is_cover_composer_placeholder(original.get("content", ""))
         ):
@@ -6738,7 +6762,7 @@ async def route(
             "/toy/letter/send",
             {
                 "content": original.get("content", ""),
-                "material": {**original.get("material", {}), **{
+                "material": {**original_material, **{
                     key: value for key, value in (body.get('material') or {}).items()
                     if key in {'route_preview_token', 'route_allow_once', 'route_video_once'}
                 }},

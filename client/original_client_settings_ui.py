@@ -4046,9 +4046,8 @@ BOOTSTRAP_JAVASCRIPT = r'''(() => {
     objectUrl: null,
     images: [],
     imagesBusy: 0,
-    pendingSend: null,
     uploadSeq: 0,
-    sendingTimer: null,
+    sendSeq: 0,
   };
   const revokeCoverObjectUrl = () => {
     if (composerStore.objectUrl) {
@@ -4056,38 +4055,114 @@ BOOTSTRAP_JAVASCRIPT = r'''(() => {
       composerStore.objectUrl = null;
     }
   };
-  const resetCoverDraft = () => {
-    composerStore.uploadSeq++;
-    composerStore.busy = false;
-    composerStore.material = null;
-    composerStore.coverLyrics = '';
-    composerStore.coverArrangement = '';
-    composerStore.output = 'audio';
-    composerStore.lyricsOnServer = false;
-    composerStore.coverStatus = '';
-    composerStore.coverFile = null;
-    revokeCoverObjectUrl();
+  const hasUnsentCoverDraft = () => Boolean(
+    composerStore.material
+    || composerStore.busy
+    || composerStore.coverLyrics.trim()
+    || composerStore.coverArrangement.trim()
+    || composerStore.output !== 'audio'
+  );
+  const hasUnsentOriginalDraft = () => Boolean(
+    composerStore.originalIntent.trim()
+    || (composerStore.originalOutput || 'audio') !== 'audio'
+    || composerStore.originalMusicDraft !== null
+  );
+  const captureSendSnapshot = (sentMode, content, material) => {
+    activeComposerView?.capture();
+    return {
+      id: ++composerStore.sendSeq,
+      mode: sentMode,
+      content,
+      uploadSeq: composerStore.uploadSeq,
+      coverSourceId: sentMode === 'cover' ? (material.cover_source_id || null) : null,
+      coverLyrics: sentMode === 'cover' ? (material.cover_lyrics ?? '') : '',
+      coverArrangement: sentMode === 'cover' ? composerStore.coverArrangement : '',
+      coverOutput: sentMode === 'cover' ? (material.cover_output || 'audio') : 'audio',
+      originalIntent: sentMode === 'original' ? composerStore.originalIntent : '',
+      originalOutput: sentMode === 'original' ? (material.original_output || 'audio') : 'audio',
+      originalMusicDraft: sentMode === 'original' ? JSON.stringify(composerStore.originalMusicDraft ?? null) : null,
+      imageIds: sentMode === 'letter' && Array.isArray(material.image_ids) ? material.image_ids.slice() : [],
+      priorDraft: composerStore.draft,
+      priorImageIds: sentMode !== 'letter' ? composerStore.images.map(item => item.image_id) : [],
+    };
   };
-  const resetOriginalDraft = () => {
-    composerStore.originalIntent = '';
-    composerStore.originalOutput = 'audio';
-    composerStore.originalMusicDraft = null;
-  };
-  const clearSentComposerDraft = (sentMode) => {
-    if (sentMode === 'cover') {
-      resetCoverDraft();
-      composerStore.draft = '';
-      composerStore.mode = 'letter';
-    } else if (sentMode === 'original') {
-      resetOriginalDraft();
-      composerStore.draft = '';
-      composerStore.mode = 'letter';
-    } else if (sentMode === 'letter') {
-      composerStore.images = [];
-      composerStore.draft = '';
+  const clearSentBySnapshot = (snapshot) => {
+    if (!snapshot) return;
+    activeComposerView?.capture();
+    let coverCleared = false;
+    let originalCleared = false;
+    let picturesCleared = false;
+    let returnToLetter = false;
+    if (snapshot.mode === 'cover') {
+      const sameSong = Boolean(snapshot.coverSourceId)
+        && composerStore.material?.cover_source_id === snapshot.coverSourceId
+        && composerStore.uploadSeq === snapshot.uploadSeq;
+      if (sameSong) {
+        composerStore.uploadSeq++;
+        composerStore.busy = false;
+        composerStore.material = null;
+        composerStore.lyricsOnServer = false;
+        composerStore.coverStatus = '';
+        composerStore.coverFile = null;
+        revokeCoverObjectUrl();
+        if (composerStore.coverLyrics === snapshot.coverLyrics) composerStore.coverLyrics = '';
+        if (composerStore.coverArrangement === snapshot.coverArrangement) composerStore.coverArrangement = '';
+        if (composerStore.output === snapshot.coverOutput) composerStore.output = 'audio';
+        coverCleared = true;
+      }
+      if (composerStore.mode !== 'letter') {
+        if (composerStore.draft === snapshot.priorDraft) composerStore.draft = '';
+        if (snapshot.priorImageIds.length) {
+          const abandoned = new Set(snapshot.priorImageIds);
+          const before = composerStore.images.length;
+          composerStore.images = composerStore.images.filter(item => !abandoned.has(item.image_id));
+          if (composerStore.images.length !== before) picturesCleared = true;
+        }
+        if (
+          (composerStore.mode === 'cover' && !hasUnsentCoverDraft())
+          || (composerStore.mode === 'original' && !hasUnsentOriginalDraft())
+        ) {
+          composerStore.mode = 'letter';
+          returnToLetter = true;
+        }
+      }
+    } else if (snapshot.mode === 'original') {
+      const sameIntent = composerStore.originalIntent === snapshot.originalIntent;
+      const sameOutput = (composerStore.originalOutput || 'audio') === snapshot.originalOutput;
+      const sameMusicDraft = JSON.stringify(composerStore.originalMusicDraft ?? null) === snapshot.originalMusicDraft;
+      if (sameIntent) composerStore.originalIntent = '';
+      if (sameOutput) composerStore.originalOutput = 'audio';
+      if (sameMusicDraft) composerStore.originalMusicDraft = null;
+      originalCleared = sameIntent || sameOutput || sameMusicDraft;
+      if (composerStore.mode !== 'letter') {
+        if (composerStore.draft === snapshot.priorDraft) composerStore.draft = '';
+        if (snapshot.priorImageIds.length) {
+          const abandoned = new Set(snapshot.priorImageIds);
+          const before = composerStore.images.length;
+          composerStore.images = composerStore.images.filter(item => !abandoned.has(item.image_id));
+          if (composerStore.images.length !== before) picturesCleared = true;
+        }
+        if (
+          (composerStore.mode === 'original' && !hasUnsentOriginalDraft())
+          || (composerStore.mode === 'cover' && !hasUnsentCoverDraft())
+        ) {
+          composerStore.mode = 'letter';
+          returnToLetter = true;
+        }
+      }
+    } else if (snapshot.mode === 'letter') {
+      if (composerStore.draft === snapshot.content) composerStore.draft = '';
+      if (snapshot.imageIds.length) {
+        const sentIds = new Set(snapshot.imageIds);
+        const before = composerStore.images.length;
+        composerStore.images = composerStore.images.filter(item => !sentIds.has(item.image_id));
+        if (composerStore.images.length !== before) picturesCleared = true;
+      }
     }
-    activeComposerView?.applyCleared(sentMode);
+    activeComposerView?.applyCleared({snapshot, coverCleared, originalCleared, picturesCleared, returnToLetter});
   };
+  composerStore.createSendSnapshot = captureSendSnapshot;
+  composerStore.confirmSent = clearSentBySnapshot;
   const syncCoverView = (options) => { activeComposerView?.syncCover(options); };
   const runCoverTranscribe = async (seq) => {
     if (composerStore.busy || !composerStore.material) return;
@@ -4129,8 +4204,6 @@ BOOTSTRAP_JAVASCRIPT = r'''(() => {
   const runCoverUpload = async (selected) => {
     if (!selected) return;
     activeComposerView?.capture();
-    composerStore.pendingSend = null;
-    clearInterval(composerStore.sendingTimer);
     if (selected.size > 256 * 1024 * 1024) {
       composerStore.coverStatus = t('请选择不超过 256 MiB 的音频。');
       syncCoverView();
@@ -4195,10 +4268,6 @@ BOOTSTRAP_JAVASCRIPT = r'''(() => {
     if(!composerStore.initialized){
       composerStore.initialized=true;
       composerStore.draft=input.value;
-    }else if(composerStore.pendingSend){
-      const pending=composerStore.pendingSend;
-      composerStore.pendingSend=null;
-      if(!input.value.trim())clearSentComposerDraft(pending.mode);
     }
     if(composerStore.mode==='letter')composerStore.draft=input.value;
     if(!document.getElementById('olivia-composer-style')){
@@ -4287,14 +4356,13 @@ BOOTSTRAP_JAVASCRIPT = r'''(() => {
       if(!initial){
         capture();
         if(state.mode==='letter')state.draft=input.value;
-        if(state.pendingSend){state.pendingSend=null;clearInterval(state.sendingTimer);}
       }
       state.mode=mode;if(mode!=='letter')state.musicMode=mode;grid.dataset.mode=mode;
       frame.hidden=mode!=='letter';frame.inert=mode!=='letter';music.hidden=mode==='letter';music.inert=mode==='letter';pictures.hidden=mode!=='letter';
       cover.hidden=mode!=='cover';cover.inert=mode!=='cover';original.hidden=mode!=='original';original.inert=mode!=='original';
       normal.setAttribute('aria-expanded',String(mode==='letter'));sing.setAttribute('aria-expanded',String(mode!=='letter'));
       originalTab.setAttribute('aria-pressed',String(mode==='original'));coverTab.setAttribute('aria-pressed',String(mode==='cover'));
-      if(mode==='letter'){audio.pause();if(!initial)setValue(state.draft)}else if(mode==='original'){audio.pause();syncOriginalText()}else syncCoverText();
+      if(mode==='letter'){audio.pause();if(!initial)setValue(state.draft)}else if(mode==='original'){audio.pause();syncOriginalText()}else{syncCover();syncCoverText()}
     };
     const select=mode=>applyMode(mode,false);
     state.select=select;
@@ -4365,25 +4433,6 @@ BOOTSTRAP_JAVASCRIPT = r'''(() => {
       if(state.imagesBusy)throw Error(t('图片还在添加，请稍候再寄出。'));
       return state.images.length?{image_ids:state.images.map(item=>item.image_id)}:null;
     };
-    // The native dialog empties its draft once the letter is on its way; the song, lyrics or pictures go with it.
-    // A failed send keeps the draft, and so the composer state stays intact.
-    state.sending=(content,sentMode=state.mode)=>{
-      clearInterval(state.sendingTimer);
-      const pending={mode:sentMode,content,at:Date.now()};
-      state.pendingSend=pending;
-      const until=pending.at+120000;
-      state.sendingTimer=setInterval(()=>{
-        if(state.pendingSend!==pending){clearInterval(state.sendingTimer);return}
-        if(!input.isConnected){clearInterval(state.sendingTimer);return}
-        if(state.mode===pending.mode&&!input.value){
-          state.pendingSend=null;clearInterval(state.sendingTimer);
-          clearSentComposerDraft(pending.mode);
-          return;
-        }
-        if(input.value===content&&Date.now()<until)return;
-        state.pendingSend=null;clearInterval(state.sendingTimer);
-      },250);
-    };
     frame.before(grid);music.append(tabs,original,cover);grid.append(navigation,frame,music,pictureFile);cover.hidden=true;cover.inert=true;
     // Keep full-width content mounted so switching cannot reflow the paper or resize the dialog.
     const sizeBodies=()=>{grid.style.setProperty('--body-width',grid.clientWidth+'px')};
@@ -4397,7 +4446,7 @@ BOOTSTRAP_JAVASCRIPT = r'''(() => {
     file.addEventListener('click',event=>event.stopPropagation());
     const filename=text('span',t('未选择原曲'));filename.className='olivia-cover-name';
     const choose=button(t('选择原曲'),()=>file.click());
-    const audio=new Audio();audio.preload='metadata';let audioTier=-1;
+    const audio=new Audio();audio.preload='metadata';let audioTier=-1,cleaned=false;
     const coverSourceUrl=id=>new URL('/toy/cover/source/'+id+'.wav',apiBase).href;
     const clearAudioElement=()=>{audio.pause();audio.removeAttribute('src');audio.load();audioTier=-1;player.hidden=true};
     const bindAudio=()=>{
@@ -4418,7 +4467,7 @@ BOOTSTRAP_JAVASCRIPT = r'''(() => {
         const sourceId=state.material.cover_source_id;
         audioTier=2;
         try{
-          const response=await fetch(coverSourceUrl(sourceId),{credentials:'omit'});
+          const response=await fetch(coverSourceUrl(sourceId),{credentials:'omit',headers:{[CONFIRM_HEADER]:CONFIRM_VALUE}});
           if(!response.ok)return false;
           const blob=await response.blob();
           if(!state.material||state.material.cover_source_id!==sourceId)return false;
@@ -4430,10 +4479,9 @@ BOOTSTRAP_JAVASCRIPT = r'''(() => {
       }
       return false;
     };
-    audio.addEventListener('error',()=>{if(!state.material||!audio.getAttribute('src'))return;void reloadAudio(false)});
+    audio.addEventListener('error',()=>{if(cleaned||!state.material||!audio.getAttribute('src'))return;void reloadAudio(false)});
     const remove=button(t('移除'),()=>{
       if(state.busy)return;
-      state.pendingSend=null;clearInterval(state.sendingTimer);
       state.uploadSeq++;
       state.material=null;state.coverLyrics='';state.lyricsOnServer=false;state.coverFile=null;state.coverStatus='';
       revokeCoverObjectUrl();clearAudioElement();
@@ -4518,6 +4566,7 @@ BOOTSTRAP_JAVASCRIPT = r'''(() => {
     state.materialForSend=()=>{
       capture();
       if(state.mode==='original')return {original_output:state.originalOutput||'audio',music_options:musicControls.read()};
+      if(state.mode!=='cover')return null;
       if(state.busy)throw Error(t('原曲还在准备中，请稍候再寄出。'));
       if(!state.material)throw Error(t('请先选择原曲。'));
       if(!lyrics.value.trim()&&!state.lyricsOnServer){lyrics.focus();throw Error(t('请填写或识别歌词后再寄出。'))}
@@ -4544,7 +4593,6 @@ BOOTSTRAP_JAVASCRIPT = r'''(() => {
     const shell=owner.closest('[role="dialog"],.el-dialog')||owner.parentElement;
     const clear=Array.from(shell.querySelectorAll('button')).find(node=>node.textContent.trim()===t('清空'));
     clear?.addEventListener('click',event=>{
-      state.pendingSend=null;clearInterval(state.sendingTimer);
       if(state.mode==='letter'){state.clearPictures();return}
       event.preventDefault();event.stopImmediatePropagation();
       if(state.mode==='original'){intent.value='';state.originalIntent='';syncOriginalText();return}
@@ -4552,25 +4600,26 @@ BOOTSTRAP_JAVASCRIPT = r'''(() => {
       arrangement.value='';state.coverArrangement='';
       remove.click();state.coverStatus=t('翻唱内容已清空，普通信件草稿保留。');status.textContent=state.coverStatus;
     },true);
-    let cleaned=false;
     const cleanup=()=>{
       if(cleaned)return;
       cleaned=true;
-      audio.pause();waveCleanup?.();bodyResize.disconnect();clearInterval(state.sendingTimer);dispose.disconnect();
+      audio.pause();audio.removeAttribute('src');audio.load();waveCleanup?.();bodyResize.disconnect();dispose.disconnect();
       if(activeComposerView===view)activeComposerView=null;
     };
-    const applyCleared=sentMode=>{
-      if(sentMode==='cover'){
-        syncCover({bindAudio:true});
-        applyMode('letter',true);
-      }else if(sentMode==='original'){
-        intent.value='';
+    const applyCleared=({snapshot,coverCleared,originalCleared,picturesCleared,returnToLetter})=>{
+      if(coverCleared)syncCover({bindAudio:true,syncText:!returnToLetter&&state.mode==='cover'});
+      if(originalCleared){
+        if(intent.value!==state.originalIntent)intent.value=state.originalIntent;
         syncOutputButtons(originalOutput,state.originalOutput||'audio');
-        musicControls.reset?.();
-        applyMode('letter',true);
-      }else if(sentMode==='letter'){
+        if(state.originalMusicDraft===null)musicControls.reset?.();
+      }
+      if(picturesCleared){
         pictureNote.textContent='';
         showPictures();
+      }
+      if(returnToLetter){
+        applyMode('letter',true);
+        if(input.value===snapshot.content||input.value===t('请为我原创演唱一首歌曲。'))setValue(state.draft);
       }
     };
     const view={input,capture,cleanup,syncCover,applyCleared,pauseAudio:()=>audio.pause()};
@@ -4718,7 +4767,27 @@ BOOTSTRAP_JAVASCRIPT = r'''(() => {
     if (once) material.route_allow_once = once;
     if (videoOnce) material.route_video_once = videoOnce;
     config.data = {...body, material};
-    if (editor) editor.sending(body.content, composerMode);
+    if (editor && typeof editor.createSendSnapshot === 'function') {
+      const snapshot = editor.createSendSnapshot(composerMode, body.content, material);
+      const prior = config.transformResponse;
+      const transforms = Array.isArray(prior) ? prior.slice() : typeof prior === 'function' ? [prior] : [];
+      let settled = false;
+      transforms.push((data, _headers, status) => {
+        if (!settled) {
+          settled = true;
+          let parsed = data;
+          if (typeof parsed === 'string') {
+            try { parsed = JSON.parse(parsed); } catch (_) { parsed = null; }
+          }
+          const httpOk = typeof status !== 'number' || (status >= 200 && status < 300);
+          if (httpOk && parsed && typeof parsed === 'object' && parsed.code === 0) {
+            try { editor.confirmSent(snapshot); } catch (_) {}
+          }
+        }
+        return data;
+      });
+      config.transformResponse = transforms;
+    }
     return config;
   };
   const mountProactiveSetting = (section) => {
@@ -5614,7 +5683,7 @@ BOOTSTRAP_JAVASCRIPT = r'''(() => {
     panel.style.cssText="border-top:1px solid #8884;padding-top:24px;display:flex;flex-direction:column;gap:16px";
     if(!composer)panel.append(text("h3",t("原创音乐"),"text-title-m"),text("p",t("调整下一首原创歌曲。保留演唱风格和参考音色，不影响翻唱。"),"text-text-secondary text-body-m"));
     const form=document.createElement("form");form.style.cssText="display:flex;flex-direction:column;gap:16px";
-    const fields={};let defaults=null,busy=false,limits=null,baseline=null,dirty=false;
+    const fields={};let defaults=null,savedOptions=null,busy=false,limits=null,baseline=null,dirty=false;
     const rawValues=()=>{const out={};for(const [name,input] of Object.entries(fields))out[name]=input.type==='checkbox'?input.checked:input.value;return out;};
     const saveDraft=()=>{if(!draft)return;dirty=true;draft.write(rawValues());};
     const snapshot=()=>{
@@ -5674,7 +5743,7 @@ BOOTSTRAP_JAVASCRIPT = r'''(() => {
     const load=async()=>{
       if(busy)return;setBusy(true);
       try{if(!setupSessionToken)await requestSetup(SETUP_STATUS_PATH);
-        const result=await requestSetup("/toy/generation/action",{action:"music_settings_status"});defaults=result.defaults;limits=result.original_music_input_limits||null;
+        const result=await requestSetup("/toy/generation/action",{action:"music_settings_status"});defaults=result.defaults;savedOptions=result.options||defaults;limits=result.original_music_input_limits||null;
         const musicPrice=result.original_music_retail_price;
         const durationHint=limits?.duration_control===false?t('当前服务自动决定原创歌曲时长，实际时长以生成结果为准。')+(musicPrice?t('原创单曲每首 ¥{min}–{max}，提交时锁定随机报价。', {min: (musicPrice.min_cents/100).toFixed(2), max: (musicPrice.max_cents/100).toFixed(2)}):''):result.original_music_provider==='suno_v6'?t("默认目标时长随机为3–4分半，可在进阶设置指定，实际时长以生成结果为准。原创单曲按时长收费 ¥2–3，含小幅随机浮动，最高 ¥3。"):result.original_music_provider==='unavailable'?t("暂时无法确认服务时长，请连接后重新读取。"):t("当前服务沿用约 110 秒原创方案。");
         const saved=draft?.read();
@@ -5700,7 +5769,7 @@ BOOTSTRAP_JAVASCRIPT = r'''(() => {
       form.addEventListener("change",saveDraft);
     }
     form.addEventListener("submit",event=>event.preventDefault());form.append(controls,status);panel.append(form);section.append(panel);void load();
-    return {read:readOptions,snapshot,reset:()=>{dirty=false;draft?.write(null);if(defaults)fill(defaults);}};
+    return {read:readOptions,snapshot,reset:()=>{dirty=false;draft?.write(null);const base=savedOptions||defaults;if(base)fill(base);}};
   };
 
   const mountDiagnosticExport = (section) => {
