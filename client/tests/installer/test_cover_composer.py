@@ -231,3 +231,815 @@ window.fetch=async(url,request)=>{
         text=True, encoding='utf-8', errors='replace', timeout=45)
     assert result.returncode == 0, result.stderr[-1500:]
     assert '<pre id="acceptance">PASS</pre>' in result.stdout, result.stdout.split('<pre id="acceptance">')[-1][:500]
+
+
+def _headless_browser():
+    browser = shutil.which('google-chrome') or shutil.which('chromium')
+    if os.name == 'nt':
+        browser = next((str(p) for p in [
+            Path('C:/Program Files/Google/Chrome/Application/chrome.exe'),
+            Path('C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'),
+        ] if p.is_file()), None)
+    if not browser:
+        pytest.skip('Headless Chromium unavailable')
+    return browser
+
+
+def _run_composer_script(tmp_path, script, *, name='case.html', budget=3500, use_real_i18n=False, lang=None, prelude=''):
+    from runtime.ui_i18n import I18N_JAVASCRIPT
+    browser = _headless_browser()
+    document = composer_document()
+    if use_real_i18n:
+        lang_setup = f'localStorage.setItem("olivia.ui.language",{lang!r});' if lang else ''
+        document = document.replace(
+            '<script data-shim>' + SHIM + '</script>',
+            '<script>' + lang_setup + I18N_JAVASCRIPT + '\nconst t=(zh,vars)=>window.oliviaI18n.t(zh,vars);</script>',
+            1,
+        )
+    if prelude:
+        document = document.replace('const routeRequest=', 'const fixtureRouteRequest=').replace(
+            'const requestSetup=', 'const fixtureRequestSetup=').replace('<script>', '<script>\n' + prelude + '\n', 1)
+    document = document.replace(
+        "const input=document.querySelector('.mail-box-write-dialog-content-textarea');",
+        "const BACK=document.getElementById('backdrop').innerHTML;\n"
+        "const input=document.querySelector('.mail-box-write-dialog-content-textarea');",
+        1,
+    )
+    helpers = r'''
+const makeWavBytes = (samples = 800) => {
+  const bytes = new Uint8Array(44 + samples * 2);
+  const view = new DataView(bytes.buffer);
+  const str = (off, s) => { for (let i = 0; i < s.length; i++) bytes[off + i] = s.charCodeAt(i); };
+  str(0, 'RIFF'); view.setUint32(4, 36 + samples * 2, true); str(8, 'WAVE');
+  str(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, 8000, true); view.setUint32(28, 16000, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+  str(36, 'data'); view.setUint32(40, samples * 2, true);
+  return bytes;
+};
+const chooseWav = async (name = '晴天.wav') => {
+  const dt = new DataTransfer();
+  dt.items.add(new File([makeWavBytes()], name, {type: 'audio/wav'}));
+  const fileInput = document.querySelector('.olivia-compose-cover input[type=file]');
+  fileInput.files = dt.files;
+  await fileInput.onchange();
+};
+const rebuildComposer = (value) => {
+  document.getElementById('backdrop').innerHTML = BACK;
+  const nextInput = document.querySelector('.mail-box-write-dialog-content-textarea');
+  const nextSend = document.getElementById('send');
+  nextInput.addEventListener('input', () => { nextSend.disabled = !nextInput.value.trim(); });
+  nextInput.value = value;
+  nextSend.disabled = !nextInput.value.trim();
+  mountCoverComposer(nextInput);
+  return {input: nextInput, send: nextSend, state: composerCovers.get(nextInput)};
+};
+'''
+    document = document.replace('</script></html>', helpers + script + '\n</script></html>')
+    page = tmp_path / name
+    page.write_text(document, encoding='utf-8')
+    result = subprocess.run([
+        browser, '--headless', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
+        '--disable-background-networking', '--disable-component-update', '--disable-extensions',
+        '--autoplay-policy=no-user-gesture-required',
+        f'--user-data-dir={tmp_path / "profile"}', f'--virtual-time-budget={budget}',
+        '--dump-dom', page.as_uri(),
+    ], capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=60)
+    assert result.returncode == 0, result.stderr[-1500:]
+    assert '<pre id="acceptance">PASS</pre>' in result.stdout, result.stdout.split('<pre id="acceptance">')[-1][:1500]
+
+
+def test_cover_draft_survives_composer_rebuild_and_sing_tab_returns_to_cover(tmp_path):
+    _run_composer_script(tmp_path, r'''
+const origFetch = window.fetch;
+let sourceFetches = 0, sourceStatus = 200;
+window.fetch = async (url, req) => {
+  const path = new URL(url).pathname;
+  if (path === '/toy/cover/lyrics') {
+    return {ok: true, json: async () => ({code: 0, data: {lyrics: '识别出的原始歌词', language: 'ja'}})};
+  }
+  if (path.startsWith('/toy/cover/source/')) {
+    sourceFetches++;
+    if (sourceStatus !== 200) return {ok: false, status: sourceStatus};
+    return {ok: true, blob: async () => new Blob([makeWavBytes()], {type: 'audio/wav'})};
+  }
+  return origFetch(url, req);
+};
+(async () => {
+  const check = (ok, msg) => { if (!ok) throw Error(msg); };
+  const send = (el) => window.__oliviaPrepareLetterRoute({url: '/toy/letter/send', data: {content: el.value}});
+
+  // Step 1: choose song, edit lyrics/arrangement, select video, send in one go.
+  const s1 = composerCovers.get(input);
+  s1.select('cover');
+  await chooseWav('晴天.wav');
+  document.querySelector('[aria-label="翻唱歌词"]').value = '我自己填的歌词';
+  document.querySelector('[aria-label="编曲风格"]').value = '  古风，二胡和竹笛 ';
+  document.querySelector('.olivia-compose-cover .olivia-cover-options button:last-child').click();
+  const c1 = await send(input);
+  check(c1.data.content === '请翻唱《晴天》。', 'step1 content');
+  check(c1.data.material.cover_source_id === 'a'.repeat(32), 'step1 source');
+  check(c1.data.material.cover_lyrics === '我自己填的歌词', 'step1 lyrics');
+  check(c1.data.material.cover_language === 'ja', 'step1 language');
+  check(c1.data.material.cover_options.arrangement === '古风，二胡和竹笛', 'step1 arrangement');
+  check(c1.data.material.cover_output === 'video', 'step1 video');
+  check(!c1.data.material.original_output, 'step1 not original');
+  const firstObjectUrl = s1.objectUrl;
+  check(typeof firstObjectUrl === 'string' && firstObjectUrl.startsWith('blob:'), 'step1 blob url');
+
+  // Step 2: leave mailbox (rebuild textarea with native kept draft) and come back.
+  const keep = input.value;
+  const r2 = rebuildComposer(keep);
+  check(r2.state.mode === 'cover', 'step2 stayed on cover tab');
+  check(!document.querySelector('.olivia-compose-cover').hidden, 'step2 cover panel visible');
+  check(document.querySelector('.olivia-cover-name').textContent === '晴天.wav', 'step2 filename');
+  check(document.querySelector('[aria-label="翻唱歌词"]').value === '我自己填的歌词', 'step2 lyrics');
+  check(document.querySelector('[aria-label="编曲风格"]').value === '  古风，二胡和竹笛 ', 'step2 arrangement');
+  check(document.querySelector('.olivia-compose-cover .olivia-cover-options button:last-child').getAttribute('aria-pressed') === 'true', 'step2 video pressed');
+  check(document.querySelector('.olivia-cover-wave canvas') !== null, 'step2 waveform canvas');
+  check(!document.querySelector('.olivia-cover-play').closest('.olivia-cover-row').hidden, 'step2 player visible');
+  check(r2.state.objectUrl === firstObjectUrl, 'step2 reuses existing playable blob url');
+  const c2 = await send(r2.input);
+  check(c2.data.material.cover_source_id === 'a'.repeat(32), 'step2 send keeps song');
+  check(c2.data.material.cover_lyrics === '我自己填的歌词', 'step2 send keeps lyrics');
+  check(c2.data.material.cover_language === 'ja', 'step2 send keeps language');
+  check(c2.data.material.cover_options.arrangement === '古风，二胡和竹笛', 'step2 send keeps arrangement');
+  check(c2.data.material.cover_output === 'video' && !c2.data.material.original_output, 'step2 send keeps video');
+
+  // Step 3: click "演唱与翻唱" (both directly and after switching to 普通信件 & rebuilding) stays/returns to cover.
+  const singBtn = () => [...document.querySelectorAll('.olivia-compose-navigation button')].find(x => x.textContent === '演唱与翻唱');
+  singBtn().click();
+  await new Promise(r => setTimeout(r, 0));
+  check(r2.state.mode === 'cover', 'step3a sing button stays on cover');
+  const c3a = await send(r2.input);
+  check(c3a.data.material.cover_source_id === 'a'.repeat(32) && c3a.data.material.cover_output === 'video' && !c3a.data.material.original_output, 'step3a direct send keeps cover');
+
+  r2.state.select('letter');
+  const r3 = rebuildComposer(r2.input.value);
+  check(r3.state.mode === 'letter', 'step3b returned to letter tab');
+  singBtn().click();
+  await new Promise(r => setTimeout(r, 0));
+  check(r3.state.mode === 'cover', 'step3b sing button returns to last music tab (cover)');
+  const c3b = await send(r3.input);
+  check(c3b.data.material.cover_source_id === 'a'.repeat(32) && c3b.data.material.cover_lyrics === '我自己填的歌词' && c3b.data.material.cover_output === 'video', 'step3b send after returning keeps cover');
+
+  // Audio preview: playable directly, reloads from coverFile or /toy/cover/source/<id>.wav on failure, never loses song.
+  const origPlay = HTMLMediaElement.prototype.play;
+  let playCalls = 0, failUntil = 0;
+  HTMLMediaElement.prototype.play = function () {
+    playCalls++;
+    if (playCalls <= failUntil) return Promise.reject(new Error('stale blob'));
+    return Promise.resolve();
+  };
+  try {
+    // 1) Reused blob plays directly without refetching server.
+    document.querySelector('.olivia-cover-play').click();
+    await new Promise(r => setTimeout(r, 20));
+    check(playCalls === 1 && sourceFetches === 0, 'direct playback reuses existing blob');
+
+    // 2) First play fails -> reloads from coverFile (new blob url) and plays.
+    playCalls = 0; failUntil = 1;
+    const beforeReload = r3.state.objectUrl;
+    document.querySelector('.olivia-cover-play').click();
+    await new Promise(r => setTimeout(r, 20));
+    check(playCalls === 2 && r3.state.objectUrl !== beforeReload && sourceFetches === 0, 'reloaded from local coverFile');
+
+    // 3) No objectUrl and no coverFile -> rebuild & play reloads from /toy/cover/source/<id>.wav.
+    r3.state.objectUrl = null; r3.state.coverFile = null;
+    const r4 = rebuildComposer(r3.input.value);
+    playCalls = 0; failUntil = 0;
+    document.querySelector('.olivia-cover-play').click();
+    await new Promise(r => setTimeout(r, 20));
+    check(sourceFetches === 1 && playCalls === 1 && r4.state.objectUrl?.startsWith('blob:'), 'reloaded from local server cover source');
+
+    // 4) Even if playback & reload completely fail, song and lyrics are never dropped.
+    r4.state.objectUrl = null; r4.state.coverFile = null; sourceStatus = 404;
+    const r5 = rebuildComposer(r4.input.value);
+    playCalls = 0; failUntil = 99;
+    document.querySelector('.olivia-cover-play').click();
+    await new Promise(r => setTimeout(r, 20));
+    check(document.querySelector('.olivia-compose-cover [role=status]').textContent.includes('无法播放'), 'playback failure reported');
+    check(r5.state.material?.cover_source_id === 'a'.repeat(32), 'playback failure did not drop song');
+    check(document.querySelector('[aria-label="翻唱歌词"]').value === '我自己填的歌词', 'playback failure did not drop lyrics');
+    const c5 = await send(r5.input);
+    check(c5.data.material.cover_source_id === 'a'.repeat(32) && c5.data.material.cover_output === 'video', 'song still sendable after preview error');
+  } finally {
+    HTMLMediaElement.prototype.play = origPlay;
+  }
+  document.getElementById('acceptance').textContent = 'PASS';
+})().catch(e => document.getElementById('acceptance').textContent = 'FAIL:' + e.message + ' ' + e.stack);
+''', name='repro3.html')
+
+
+def test_cover_send_failure_retains_draft_for_retry_across_rebuild(tmp_path):
+    _run_composer_script(tmp_path, r'''
+(async () => {
+  const check = (ok, msg) => { if (!ok) throw Error(msg); };
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+  const send = el => window.__oliviaPrepareLetterRoute({url: '/toy/letter/send', data: {content: el.value}});
+
+  const st = composerCovers.get(input);
+  st.select('cover');
+  await chooseWav('晴天.wav');
+  document.querySelector('[aria-label="翻唱歌词"]').value = '失败后保留的歌词';
+  document.querySelector('[aria-label="编曲风格"]').value = '民谣吉他';
+  document.querySelector('.olivia-compose-cover .olivia-cover-options button:last-child').click();
+
+  // Failure 1: route-preview fails before send -> everything stays intact for retry.
+  failRoute = true;
+  let caught = '';
+  try { await send(input); } catch (e) { caught = e.message; }
+  check(caught.includes('LLM_TIMEOUT'), 'preflight error surfaced');
+  failRoute = false;
+
+  // Failure 2: preflight succeeds (sets pendingSend), then HTTP /send fails so native keeps input.value.
+  const prepared1 = await send(input);
+  check(prepared1.data.material.cover_source_id === 'a'.repeat(32) && prepared1.data.material.cover_output === 'video', 'first prepared payload');
+  await wait(400);
+  check(st.material?.cover_source_id === 'a'.repeat(32), 'kept while dialog open after failed HTTP send');
+
+  // User leaves mailbox and comes back while native still holds draft -> still intact and retryable.
+  const r2 = rebuildComposer(input.value);
+  check(r2.state.mode === 'cover', 'still on cover tab after failed send + rebuild');
+  check(r2.state.material?.cover_source_id === 'a'.repeat(32), 'song retained across failed send + rebuild');
+  check(document.querySelector('[aria-label="翻唱歌词"]').value === '失败后保留的歌词', 'lyrics retained');
+  check(document.querySelector('[aria-label="编曲风格"]').value === '民谣吉他', 'arrangement retained');
+  const retry = await send(r2.input);
+  check(retry.data.material.cover_source_id === 'a'.repeat(32), 'retry carries song');
+  check(retry.data.material.cover_lyrics === '失败后保留的歌词', 'retry carries lyrics');
+  check(retry.data.material.cover_options.arrangement === '民谣吉他', 'retry carries arrangement');
+  check(retry.data.material.cover_output === 'video', 'retry carries video');
+  document.getElementById('acceptance').textContent = 'PASS';
+})().catch(e => document.getElementById('acceptance').textContent = 'FAIL:' + e.message);
+''', name='send-fail.html', prelude='''
+let failRoute = false;
+const routeRequest = async (path, body) => {
+  if (failRoute) throw new Error('LLM_TIMEOUT');
+  return fixtureRouteRequest(path, body);
+};
+const requestSetup = (...args) => fixtureRequestSetup(...args);
+''')
+
+
+def test_cover_send_success_clears_song_and_lyrics_for_next_letter(tmp_path):
+    _run_composer_script(tmp_path, r'''
+(async () => {
+  const check = (ok, msg) => { if (!ok) throw Error(msg); };
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+  const send = el => window.__oliviaPrepareLetterRoute({url: '/toy/letter/send', data: {content: el.value}});
+
+  // Path A: send succeeds, dialog closes immediately, next letter opens with empty native draft.
+  const st = composerCovers.get(input);
+  st.select('cover');
+  await chooseWav('晴天.wav');
+  document.querySelector('[aria-label="翻唱歌词"]').value = '第一封歌词';
+  document.querySelector('[aria-label="编曲风格"]').value = '弦乐';
+  document.querySelector('.olivia-compose-cover .olivia-cover-options button:last-child').click();
+  const c1 = await send(input);
+  check(c1.data.material.cover_source_id === 'a'.repeat(32) && c1.data.material.cover_output === 'video', 'first cover sent');
+
+  const r2 = rebuildComposer('');
+  check(r2.state.mode === 'letter' && r2.input.value === '', 'next letter starts clean on ordinary tab');
+  check(r2.state.material === null, 'previous cover song cleared');
+  const sing = [...document.querySelectorAll('.olivia-compose-navigation button')].find(x => x.textContent === '演唱与翻唱');
+  sing.click();
+  check(r2.state.mode === 'cover', 'sing button remembers cover sub-tab');
+  check(document.querySelector('.olivia-cover-name').textContent === '未选择原曲', 'filename reset');
+  check(document.querySelector('[aria-label="翻唱歌词"]').value === '', 'lyrics cleared');
+  check(document.querySelector('[aria-label="编曲风格"]').value === '', 'arrangement cleared');
+  check(document.querySelector('.olivia-compose-cover .olivia-cover-options button').getAttribute('aria-pressed') === 'true', 'output reset to audio');
+  check(r2.send.disabled, 'empty cover cannot send');
+
+  // Path B: dialog stays open while native empties draft after successful send.
+  await chooseWav('稻香.wav');
+  document.querySelector('[aria-label="翻唱歌词"]').value = '第二封歌词';
+  await send(r2.input);
+  r2.input.value = '';
+  await wait(450);
+  check(r2.state.material === null && r2.state.mode === 'letter', 'in-place draft clear resets cover state');
+  check(document.querySelector('[aria-label="翻唱歌词"]').value === '', 'in-place lyrics cleared');
+  document.getElementById('acceptance').textContent = 'PASS';
+})().catch(e => document.getElementById('acceptance').textContent = 'FAIL:' + e.message);
+''', name='send-success.html')
+
+
+def test_cover_leave_mid_selection_and_mid_upload_preserves_state(tmp_path):
+    _run_composer_script(tmp_path, r'''
+const origFetch = window.fetch;
+let holdUpload = false, releaseUpload = null, holdLyrics = false, releaseLyrics = null;
+window.fetch = async (url, req) => {
+  const path = new URL(url).pathname;
+  if (path === '/toy/cover/upload') {
+    if (holdUpload) await new Promise(r => { releaseUpload = r; });
+    return {ok: true, json: async () => ({code: 0, data: {source_id: 'b'.repeat(32), asr_available: true}})};
+  }
+  if (path === '/toy/cover/lyrics') {
+    if (holdLyrics) await new Promise(r => { releaseLyrics = r; });
+    return {ok: true, json: async () => ({code: 0, data: {lyrics: '途中识别出的歌词', language: 'zh'}})};
+  }
+  return origFetch(url, req);
+};
+(async () => {
+  const check = (ok, msg) => { if (!ok) throw Error(msg); };
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+  const send = el => window.__oliviaPrepareLetterRoute({url: '/toy/letter/send', data: {content: el.value}});
+
+  // Case 1: switch to cover tab, leave BEFORE picking a song, come back -> stays on cover tab.
+  composerCovers.get(input).select('cover');
+  const r1 = rebuildComposer('');
+  check(r1.state.mode === 'cover' && r1.state.material === null && r1.send.disabled, 'left before picking file stays on cover');
+
+  // Case 2: pick song -> leave WHILE upload in flight -> come back while still uploading -> leave during ASR -> ASR finishes while away -> come back.
+  holdUpload = true; holdLyrics = true;
+  const uploading = chooseWav('夜曲.wav');
+  await wait(0);
+  check(r1.state.busy === true, 'upload started');
+  const r2 = rebuildComposer('');
+  check(r2.state.mode === 'cover' && r2.state.busy === true, 'still busy on cover after returning mid-upload');
+  check(document.querySelector('.olivia-compose-cover .olivia-cover-row button').disabled, 'choose disabled while uploading');
+
+  releaseUpload();
+  await wait(20);
+  check(r2.state.material?.cover_source_id === 'b'.repeat(32) && r2.state.busy === true, 'uploaded and transcribing');
+  check(r2.input.value === '请翻唱《夜曲》。', 'input synced after upload finished on rebuilt view');
+
+  const keepDuringAsr = r2.input.value;
+  document.getElementById('backdrop').innerHTML = BACK;
+  releaseLyrics();
+  await uploading;
+  await wait(10);
+
+  const r3 = rebuildComposer(keepDuringAsr);
+  check(r3.state.mode === 'cover' && r3.state.busy === false, 'ASR finished cleanly while away');
+  check(document.querySelector('.olivia-cover-name').textContent === '夜曲.wav', 'filename hydrated');
+  check(document.querySelector('[aria-label="翻唱歌词"]').value === '途中识别出的歌词', 'lyrics hydrated after away-ASR');
+  check(r3.state.material.cover_language === 'zh', 'language hydrated after away-ASR');
+  const prepared = await send(r3.input);
+  check(prepared.data.content === '请翻唱《夜曲》。', 'send content matches');
+  check(prepared.data.material.cover_source_id === 'b'.repeat(32), 'send carries uploaded song');
+  check(prepared.data.material.cover_lyrics === '途中识别出的歌词', 'send carries recognized lyrics');
+  document.getElementById('acceptance').textContent = 'PASS';
+})().catch(e => document.getElementById('acceptance').textContent = 'FAIL:' + e.message + ' ' + e.stack);
+''', name='mid-upload.html')
+
+
+def test_cover_switch_song_replaces_old_and_survives_rebuild(tmp_path):
+    _run_composer_script(tmp_path, r'''
+const origFetch = window.fetch;
+let seq = 0;
+window.fetch = async (url, req) => {
+  const path = new URL(url).pathname;
+  if (path === '/toy/cover/upload') {
+    if (uploadFails) return {ok: false, json: async () => ({code: 400})};
+    seq++;
+    return {ok: true, json: async () => ({code: 0, data: {source_id: String(seq).repeat(32), asr_available: true}})};
+  }
+  if (path === '/toy/cover/lyrics') {
+    const body = JSON.parse(req.body);
+    if (body.source_id === '1'.repeat(32)) return {ok: true, json: async () => ({code: 0, data: {lyrics: '第一首歌词', language: 'zh'}})};
+    return {ok: true, json: async () => ({code: 0, data: {lyrics: '第二首歌词', language: 'en'}})};
+  }
+  return origFetch(url, req);
+};
+(async () => {
+  const check = (ok, msg) => { if (!ok) throw Error(msg); };
+  const send = el => window.__oliviaPrepareLetterRoute({url: '/toy/letter/send', data: {content: el.value}});
+
+  const st = composerCovers.get(input);
+  st.select('cover');
+  await chooseWav('第一首.wav');
+  document.querySelector('[aria-label="编曲风格"]').value = '钢琴抒情';
+  document.querySelector('.olivia-compose-cover .olivia-cover-options button:last-child').click();
+  const url1 = st.objectUrl;
+
+  uploadFails = true;
+  await chooseWav('坏文件.wav');
+  uploadFails = false;
+  check(st.material.cover_source_id === '1'.repeat(32) && document.querySelector('[aria-label="翻唱歌词"]').value === '第一首歌词', 'failed swap preserves first song');
+
+  await chooseWav('第二首.wav');
+  check(st.material.cover_source_id === '2'.repeat(32) && st.objectUrl !== url1, 'swapped to second song');
+  check(input.value === '请翻唱《第二首》。', 'content updated to second song');
+
+  const r2 = rebuildComposer(input.value);
+  check(r2.state.mode === 'cover', 'stayed on cover');
+  check(document.querySelector('.olivia-cover-name').textContent === '第二首.wav', 'second filename preserved');
+  check(document.querySelector('[aria-label="翻唱歌词"]').value === '第二首歌词', 'second lyrics preserved');
+  check(document.querySelector('[aria-label="编曲风格"]').value === '钢琴抒情', 'arrangement preserved across swap');
+  const prepared = await send(r2.input);
+  check(prepared.data.content === '请翻唱《第二首》。', 'send content is second song');
+  check(prepared.data.material.cover_source_id === '2'.repeat(32), 'send source is second song');
+  check(prepared.data.material.cover_lyrics === '第二首歌词', 'send lyrics are second song');
+  check(prepared.data.material.cover_language === 'en', 'send language is second song');
+  check(prepared.data.material.cover_output === 'video', 'send output stays video');
+  document.getElementById('acceptance').textContent = 'PASS';
+})().catch(e => document.getElementById('acceptance').textContent = 'FAIL:' + e.message);
+''', name='switch-song.html')
+
+
+def test_original_composer_draft_survives_rebuild(tmp_path):
+    _run_composer_script(tmp_path, r'''
+(async () => {
+  const check = (ok, msg) => { if (!ok) throw Error(msg); };
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+  const send = el => window.__oliviaPrepareLetterRoute({url: '/toy/letter/send', data: {content: el.value}});
+
+  const st = composerCovers.get(input);
+  st.select('original');
+  await wait(20);
+  const intent = document.querySelector('.olivia-original-intent textarea');
+  intent.value = '秋天的晚风';
+  intent.dispatchEvent(new Event('input'));
+  document.querySelector('[name=caption]').value = '温暖的钢琴民谣';
+  document.querySelector('[name=title]').value = '晚风';
+  document.querySelector('[name=duration]').value = '210';
+  document.querySelector('[name=negative_tags]').value = '重金属';
+  document.querySelector('[name=style_weight]').value = '0.75';
+  document.querySelector('[name=weirdness_constraint]').value = '0.25';
+  document.querySelector('.olivia-compose-original .olivia-cover-options button:last-child').click();
+
+  const r2 = rebuildComposer(input.value);
+  await wait(30);
+  check(r2.state.mode === 'original', 'rebuilt back onto original tab');
+  check(document.querySelector('.olivia-original-intent textarea').value === '秋天的晚风', 'original intent preserved');
+  check(document.querySelector('[name=caption]').value === '温暖的钢琴民谣', 'caption preserved');
+  check(document.querySelector('[name=title]').value === '晚风', 'title preserved');
+  check(document.querySelector('[name=duration]').value === '210', 'duration preserved');
+  check(document.querySelector('[name=negative_tags]').value === '重金属', 'negative_tags preserved');
+  check(document.querySelector('[name=style_weight]').value === '0.75', 'style_weight preserved');
+  check(document.querySelector('[name=weirdness_constraint]').value === '0.25', 'weirdness_constraint preserved');
+  check(document.querySelector('.olivia-compose-original .olivia-cover-options button:last-child').getAttribute('aria-pressed') === 'true', 'original video pressed');
+
+  const prepared = await send(r2.input);
+  check(prepared.data.content === '请为我原创演唱一首歌曲。秋天的晚风', 'original content preserved');
+  check(prepared.data.material.original_output === 'video', 'original video sent');
+  check(prepared.data.material.music_options.caption === '温暖的钢琴民谣', 'caption sent');
+  check(prepared.data.material.music_options.title === '晚风', 'title sent');
+  check(prepared.data.material.music_options.duration === 210, 'duration sent');
+  check(prepared.data.material.music_options.negative_tags === '重金属', 'negative_tags sent');
+  check(prepared.data.material.music_options.style_weight === 0.75, 'style_weight sent');
+  check(prepared.data.material.music_options.weirdness_constraint === 0.25, 'weirdness_constraint sent');
+  check(!prepared.data.material.cover_source_id, 'original carries no cover');
+
+  r2.state.select('letter');
+  const r3 = rebuildComposer(r2.input.value);
+  await wait(20);
+  check(r3.state.mode === 'letter', 'on letter tab');
+  [...document.querySelectorAll('.olivia-compose-navigation button')].find(x => x.textContent === '演唱与翻唱').click();
+  await wait(20);
+  check(r3.state.mode === 'original', 'sing button returns to original');
+  check(document.querySelector('.olivia-original-intent textarea').value === '秋天的晚风', 'intent still intact');
+
+  await send(r3.input);
+  const r4 = rebuildComposer('');
+  await wait(20);
+  check(r4.state.mode === 'letter', 'clean next letter after original send');
+  [...document.querySelectorAll('.olivia-compose-navigation button')].find(x => x.textContent === '演唱与翻唱').click();
+  await wait(20);
+  check(r4.state.mode === 'original' && document.querySelector('.olivia-original-intent textarea').value === '', 'original intent cleared after send');
+  check(document.querySelector('[name=caption]').value === '', 'caption cleared after send');
+  check(document.querySelector('.olivia-compose-original .olivia-cover-options button').getAttribute('aria-pressed') === 'true', 'original output reset to audio');
+  document.getElementById('acceptance').textContent = 'PASS';
+})().catch(e => document.getElementById('acceptance').textContent = 'FAIL:' + e.message + ' ' + e.stack);
+''', name='original-rebuild.html')
+
+
+@pytest.mark.parametrize('lang,expected_msg', [
+    ('zh-cn', '请先选好要翻唱的歌，再寄出'),
+    ('en', 'Please choose the song you want covered before sending.'),
+])
+def test_cover_placeholder_without_song_blocked_on_frontend_zh_and_en(tmp_path, lang, expected_msg):
+    _run_composer_script(tmp_path, f'''
+(async () => {{
+  const check = (ok, msg) => {{ if (!ok) throw Error(msg); }};
+  const send = text => window.__oliviaPrepareLetterRoute({{url: '/toy/letter/send', data: {{content: text}}}});
+  const state = composerCovers.get(input);
+
+  for (const placeholder of ['请翻唱《晴天》。', 'Please cover “Sunny Day”.']) {{
+    state.select('letter');
+    input.value = placeholder;
+    const beforeCalls = calls.length, beforeBilling = billingCalls;
+    let blocked = null;
+    try {{ await send(placeholder); }} catch (e) {{ blocked = e; }}
+    check(blocked && blocked.message === {expected_msg!r}, 'blocked message for ' + placeholder + ': ' + blocked?.message);
+    check(state.mode === 'cover', 'switched to cover tab for ' + placeholder);
+    check(document.querySelector('.olivia-compose-cover [role=status]').textContent === {expected_msg!r}, 'status hint shown');
+    check(calls.length === beforeCalls && billingCalls === beforeBilling, 'no route-preview or billing call when blocked');
+  }}
+
+  // Ordinary letters written by the user are never blocked.
+  state.select('letter');
+  for (const ordinary of [
+    '今晚想听你唱一首歌。',
+    '今天想听你翻唱晴天',
+    '林离，请翻唱《晴天》。',
+    '请翻唱《晴天》和《稻香》。',
+    '请翻唱《晴天》',
+    'Please cover Sunny Day.',
+    'Please cover "Sunny Day".',
+  ]) {{
+    input.value = ordinary;
+    const ok = await send(ordinary);
+    check(ok.data.content === ordinary && !ok.data.material.cover_source_id, 'ordinary letter allowed: ' + ordinary);
+  }}
+  document.getElementById('acceptance').textContent = 'PASS';
+}})().catch(e => document.getElementById('acceptance').textContent = 'FAIL:' + e.message);
+''', name=f'guard-{lang}.html', use_real_i18n=True, lang=lang, prelude='''
+let billingCalls = 0;
+const routeRequest = (...args) => fixtureRouteRequest(...args);
+const requestSetup = async (path, body) => {
+  if (body?.action === 'billing_quote') billingCalls++;
+  return fixtureRequestSetup(path, body);
+};
+''')
+
+
+def _write_test_wav(path: Path):
+    import wave
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), 'wb') as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(16000)
+        wav.writeframes(b'\0\0' * 1600)
+
+
+def test_cover_placeholder_without_song_blocked_on_server_and_old_page(tmp_path, monkeypatch):
+    import asyncio
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    import local_server as server
+    from letter_triage import TriageResult
+    from runtime.video_reply_settings import VideoReplySettingsStore, REPLY_ROUTES
+
+    settings = VideoReplySettingsStore.initialize(tmp_path)
+    settings.mutate_tier('video_reply_setting:guard', 'audio')
+    monkeypatch.setattr(server, 'video_reply_settings_store', settings)
+    monkeypatch.setattr(server.store, 'letters', [])
+    monkeypatch.setattr(server.store, 'request_keys', {})
+    monkeypatch.setattr(server, '_reply_route_previews', {})
+    monkeypatch.setattr(server, '_persist_store_state', lambda: None)
+    monkeypatch.setattr(server, '_schedule_reply_job', lambda *a, **k: None)
+    monkeypatch.setattr(server, '_missing_memory_component', lambda: None)
+    monkeypatch.setattr(server, '_video_reply_dependencies_ready', lambda: True)
+    monkeypatch.setattr(server, '_route_readiness', lambda *a, **k: dict.fromkeys(REPLY_ROUTES, True))
+    monkeypatch.setenv('OLIVIA_LOCAL_DATA_ROOT', str(tmp_path))
+
+    classified = []
+    async def classify(content, routes):
+        classified.append(content)
+        return TriageResult('normal', 'text_letter', 'ordinary', 'completed', False)
+    monkeypatch.setattr(server, '_classify_managed_route', classify)
+
+    async def scenario():
+        previews_for_old_page = {}
+        for placeholder in ('请翻唱《晴天》。', 'Please cover “Sunny Day”.'):
+            preview = await server.route('POST', '/toy/letter/route-preview', {'content': placeholder}, {})
+            assert preview['code'] == 0, preview
+            assert preview['data']['requires_cover_audio'] is True
+            assert preview['data']['requested_route'] is None
+            assert classified == []
+            previews_for_old_page[placeholder] = preview['data']
+
+            for extra_material in ({}, {'original_output': 'audio'}):
+                refused = await server.route(
+                    'POST', '/toy/letter/send',
+                    {'content': placeholder, 'material': extra_material}, {}, defer_reply=True,
+                )
+                assert refused['code'] == 400, refused
+                assert refused['message'] == 'COVER_SOURCE_REQUIRED'
+                assert refused['data']['error_code'] == 'COVER_SOURCE_REQUIRED'
+                assert refused['data']['requires_cover_audio'] is True
+                assert server.store.letters == []
+                assert classified == []
+
+        for ordinary in (
+            '今天想听你翻唱晴天',
+            '林离，请翻唱《晴天》。',
+            '请翻唱《晴天》和《稻香》。',
+            'Please cover Sunny Day.',
+        ):
+            preview = await server.route('POST', '/toy/letter/route-preview', {'content': ordinary}, {})
+            assert preview['code'] == 0 and preview['data']['requires_cover_audio'] is False
+            sent = await server.route(
+                'POST', '/toy/letter/send',
+                {'content': ordinary, 'material': {'route_preview_token': preview['data']['token']}},
+                {}, defer_reply=True,
+            )
+            assert sent['code'] == 0, sent
+            server.store.letters[0]['letter_status'] = 'COMPLETED'
+        assert len(classified) == 4
+        assert len(server.store.letters) == 4
+
+        source_id = 'c' * 32
+        wav_path = tmp_path / 'cover-inputs' / source_id / 'source.wav'
+        _write_test_wav(wav_path)
+        app = web.Application()
+        app.router.add_route('*', '/{tail:.*}', server.handler)
+        async with TestClient(TestServer(app)) as client:
+            ok_resp = await client.get(f'/toy/cover/source/{source_id}.wav')
+            assert ok_resp.status == 200
+            assert ok_resp.content_type == 'audio/wav'
+            assert await ok_resp.read() == wav_path.read_bytes()
+            assert (await client.get('/toy/cover/source/' + ('d' * 32) + '.wav')).status == 404
+            assert (await client.get('/toy/cover/source/not-a-valid-id.wav')).status == 404
+            assert (await client.get('/toy/cover/source/' + source_id + '.mp3')).status == 404
+        return previews_for_old_page
+
+    previews_for_old_page = asyncio.run(scenario())
+
+    # Old 2.5.30 page paired with new local_server.py: even without client-side template matching,
+    # preview.requires_cover_audio from local_server switches to cover and cancels before billing/send.
+    node = shutil.which('node')
+    if node:
+        import json
+        script = r'''
+const assert = require('node:assert/strict');
+const previews = ''' + json.dumps(previews_for_old_page, ensure_ascii=False) + r''';
+(async () => {
+  for (const [content, preview] of Object.entries(previews)) {
+    let tab = 'letter', billed = false;
+    const editor = { select(mode) { tab = mode; } };
+    const config = { url: '/toy/letter/send', data: { content } };
+    const runOld2530Gate = async () => {
+      const material = { route_preview_token: preview.token };
+      if (preview.requires_cover_audio && !material.cover_source_id) {
+        editor.select('cover');
+        throw Object.assign(new Error('请在翻唱页选择原曲并确认歌词，再点击寄出。'), { config, code: 'ERR_CANCELED', __CANCEL__: true });
+      }
+      billed = true;
+      return config;
+    };
+    await assert.rejects(() => runOld2530Gate(), err => err.__CANCEL__ === true);
+    assert.equal(tab, 'cover');
+    assert.equal(billed, false);
+  }
+})().catch(e => { console.error(e); process.exitCode = 1; });
+'''
+        p = tmp_path / 'old-page-new-server.cjs'
+        p.write_text(script, encoding='utf-8')
+        res = subprocess.run([node, str(p)], capture_output=True, text=True, timeout=15)
+        assert res.returncode == 0, res.stderr
+
+
+@pytest.mark.parametrize('tier', ['audio', 'video'])
+@pytest.mark.parametrize('cover_output', ['video', 'audio'])
+def test_resend_cover_letter_preserves_song_and_video_choice(tmp_path, monkeypatch, tier, cover_output):
+    import asyncio
+    import local_server as server
+    from runtime.video_reply_settings import VideoReplySettingsStore, REPLY_ROUTES
+
+    settings = VideoReplySettingsStore.initialize(tmp_path)
+    settings.mutate_tier('video_reply_setting:resend-cover', tier)
+    monkeypatch.setattr(server, 'video_reply_settings_store', settings)
+    monkeypatch.setattr(server.store, 'request_keys', {})
+    monkeypatch.setattr(server, '_reply_route_previews', {})
+    monkeypatch.setattr(server, '_persist_store_state', lambda: None)
+    monkeypatch.setattr(server, '_schedule_reply_job', lambda *a, **k: None)
+    monkeypatch.setattr(server, '_missing_memory_component', lambda: None)
+    monkeypatch.setattr(server, '_video_reply_dependencies_ready', lambda: True)
+    monkeypatch.setattr(server, '_route_readiness', lambda *a, **k: dict.fromkeys(REPLY_ROUTES, True))
+    monkeypatch.setattr(server, '_classify_managed_route', lambda *a: pytest.fail('cover resend must not classify as ordinary/original'))
+    monkeypatch.setenv('OLIVIA_LOCAL_DATA_ROOT', str(tmp_path))
+
+    source_id = 'e' * 32
+    _write_test_wav(tmp_path / 'cover-inputs' / source_id / 'source.wav')
+    original = {
+        'letter_id': 'failed-cover',
+        'letter_status': 'FAILED',
+        'content': '请翻唱《晴天》。',
+        'music_provider': 'ace_step_xl_cover',
+        'material': {
+            'cover_source_id': source_id,
+            'cover_output': cover_output,
+            'cover_lyrics': '重寄保留的歌词',
+            'cover_language': 'zh',
+            'cover_options': {'engine': 'yue2', 'arrangement': '古风'},
+        },
+        'error_code': 'GPU_CONNECTION_TIMEOUT',
+    }
+    monkeypatch.setattr(server.store, 'letters', [original])
+
+    async def scenario():
+        preview = await server.route('POST', '/toy/letter/route-preview', {'letter_id': 'failed-cover'}, {})
+        assert preview['code'] == 0, preview
+        pdata = preview['data']
+        assert pdata['requires_cover_audio'] is True
+        assert pdata['requested_route'] == 'singing_video'
+        assert pdata['video_enabled'] is (cover_output == 'video')
+        override = {'route_preview_token': pdata['token']}
+        if pdata['needs_confirmation']:
+            override['route_allow_once'] = 'singing_video'
+        if pdata['needs_video_confirmation']:
+            override['route_video_once'] = 'singing_video'
+        resent = await server.route('POST', '/toy/letter/resend', {'letter_id': 'failed-cover', 'material': override}, {}, defer_reply=True)
+        assert resent['code'] == 0, resent
+        replacement = next(row for row in server.store.letters if row['letter_id'] != 'failed-cover')
+        assert original['superseded_by'] == replacement['letter_id']
+        assert replacement['music_provider'] == 'ace_step_xl_cover'
+        assert replacement['material']['cover_source_id'] == source_id
+        assert replacement['material']['cover_output'] == cover_output
+        assert replacement['material']['cover_lyrics'] == '重寄保留的歌词'
+        assert replacement['material']['cover_language'] == 'zh'
+        assert replacement['material']['cover_options'] == {'engine': 'yue2', 'arrangement': '古风'}
+        assert replacement['reply_route_videos']['singing_video'] is (cover_output == 'video')
+        assert replacement['route_preflight']['music_intent'] == 'adapt'
+
+    asyncio.run(scenario())
+
+
+def test_resend_cover_letter_when_song_missing_rejects_clearly_without_becoming_original(tmp_path, monkeypatch):
+    import asyncio
+    import local_server as server
+    from runtime.video_reply_settings import VideoReplySettingsStore, REPLY_ROUTES
+
+    settings = VideoReplySettingsStore.initialize(tmp_path)
+    settings.mutate_tier('video_reply_setting:resend-missing', 'video')
+    monkeypatch.setattr(server, 'video_reply_settings_store', settings)
+    monkeypatch.setattr(server.store, 'request_keys', {})
+    monkeypatch.setattr(server, '_reply_route_previews', {})
+    monkeypatch.setattr(server, '_persist_store_state', lambda: None)
+    monkeypatch.setattr(server, '_schedule_reply_job', lambda *a, **k: pytest.fail('missing cover must not schedule reply'))
+    monkeypatch.setattr(server, '_missing_memory_component', lambda: None)
+    monkeypatch.setattr(server, '_video_reply_dependencies_ready', lambda: True)
+    monkeypatch.setattr(server, '_route_readiness', lambda *a, **k: dict.fromkeys(REPLY_ROUTES, True))
+    monkeypatch.setattr(server, '_classify_managed_route', lambda *a: pytest.fail('missing cover resend must not classify as original'))
+    monkeypatch.setenv('OLIVIA_LOCAL_DATA_ROOT', str(tmp_path))
+
+    missing_cases = [
+        {
+            'letter_id': 'deleted-audio-file',
+            'letter_status': 'FAILED',
+            'content': '请翻唱《晴天》。',
+            'music_provider': 'ace_step_xl_cover',
+            'material': {'cover_source_id': 'f' * 32, 'cover_output': 'video', 'cover_lyrics': '歌词'},
+        },
+        {
+            'letter_id': 'missing-id-zh',
+            'letter_status': 'FAILED',
+            'content': '请翻唱《晴天》。',
+            'material': {},
+        },
+        {
+            'letter_id': 'missing-id-en',
+            'letter_status': 'FAILED',
+            'content': 'Please cover “Sunny Day”.',
+            'material': {},
+        },
+        {
+            'letter_id': 'missing-id-cover-provider',
+            'letter_status': 'FAILED',
+            'content': '自定义翻唱说明',
+            'music_provider': 'ace_step_xl_cover',
+            'material': {},
+        },
+    ]
+
+    async def scenario():
+        for original in missing_cases:
+            row = dict(original)
+            monkeypatch.setattr(server.store, 'letters', [row])
+            preview = await server.route('POST', '/toy/letter/route-preview', {'letter_id': row['letter_id']}, {})
+            assert preview['code'] == 400, (row['letter_id'], preview)
+            assert preview['message'] == 'COVER_SOURCE_REQUIRED'
+            assert preview['data']['error_code'] == 'COVER_SOURCE_REQUIRED'
+            assert preview['data']['requires_cover_audio'] is True
+
+            resent = await server.route('POST', '/toy/letter/resend', {'letter_id': row['letter_id']}, {}, defer_reply=True)
+            assert resent['code'] == 400, (row['letter_id'], resent)
+            assert resent['message'] == 'COVER_SOURCE_REQUIRED'
+            assert resent['data']['error_code'] == 'COVER_SOURCE_REQUIRED'
+            assert resent['data']['requires_cover_audio'] is True
+            assert len(server.store.letters) == 1
+            assert 'superseded_by' not in row
+
+    asyncio.run(scenario())
+
+    node = shutil.which('node')
+    if node:
+        source = BOOTSTRAP_JAVASCRIPT
+        start = source.index('  window.__oliviaPrepareLetterRoute =')
+        end = source.index('  const mountProactiveSetting', start)
+        script = r'''
+const assert = require('node:assert/strict');
+global.window = {};
+const apiBase = 'http://127.0.0.1:8899';
+const proactiveState = {busy: false}, coverComposer = null;
+async function routeRequest() { throw new Error('COVER_SOURCE_REQUIRED'); }
+async function requestSetup() { assert.fail('missing cover resend must not quote billing'); }
+async function confirmAction() { assert.fail('missing cover resend must not confirm charge'); }
+''' + source[start:end] + r'''
+(async () => {
+  const req = {url: '/toy/letter/resend', data: {letterId: 'deleted-audio-file'}};
+  await assert.rejects(() => window.__oliviaPrepareLetterRoute(req), error => {
+    assert.match(error.message, /请先选好要翻唱的歌，再寄出/);
+    assert.match(error.message, /COVER_SOURCE_REQUIRED/);
+    assert.match(error.message, /本次没有重复寄出/);
+    assert.equal(error.config, req);
+    return true;
+  });
+})().catch(e => { console.error(e); process.exitCode = 1; });
+'''
+        path = tmp_path / 'resend-missing-cover.cjs'
+        path.write_text(script, encoding='utf-8')
+        result = subprocess.run([node, str(path)], capture_output=True, text=True, timeout=15)
+        assert result.returncode == 0, result.stderr
