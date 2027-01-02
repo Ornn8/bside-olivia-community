@@ -824,7 +824,7 @@ EN: dict[str, str] = {
     "长期记忆运行组件加载失败，当前无法生成回信。请修复长期记忆组件后重试，信件草稿已保留。": "The long-term memory runtime failed to load, so a reply can't be generated right now. Please repair the long-term memory component and try again. Your letter draft is kept.",
     "本次没有重复寄出。": " It was not sent again this time.",
     "信件尚未寄出。": " The letter hasn't been sent.",
-    "请在翻唱页选择原曲并确认歌词，再点击寄出。": "Please choose a song and confirm the lyrics on the Cover tab, then click send.",
+    "请先选好要翻唱的歌，再寄出": "Please choose the song you want covered before sending.",
     "请重启客户端以更新原创收费确认。草稿已保留。": "Please restart the app to update the original-song charge confirmation. Your draft is kept.",
     "Olivia 可用余额不足，无法预留本次生成费用，请先充值。草稿已保留。": "Your available Olivia balance is too low to hold the cost of this generation. Please top up first. Your draft is kept.",
     "无法核对云端生成费用，请检查云端连接后重试。草稿已保留。": "Couldn't verify the cloud generation cost. Please check your cloud connection and try again. Your draft is kept.",
@@ -1505,6 +1505,26 @@ EN: dict[str, str] = {
     "读取聊天设置失败": "Couldn't load chat settings",
 }
 
+COVER_CONTENT_TEMPLATE = "请翻唱《{name}》。"
+COVER_CONTENT_TEMPLATES = (COVER_CONTENT_TEMPLATE, EN[COVER_CONTENT_TEMPLATE])
+
+
+def is_cover_composer_placeholder(content: object) -> bool:
+    """Return True iff content matches the exact sentence filled by the cover tab (zh or en)."""
+    if not isinstance(content, str):
+        return False
+    value = content.strip()
+    for template in COVER_CONTENT_TEMPLATES:
+        prefix, suffix = template.split("{name}", 1)
+        if value.startswith(prefix) and value.endswith(suffix) and len(value) >= len(prefix) + len(suffix):
+            name = value[len(prefix):len(value) - len(suffix) if suffix else len(value)]
+            if name.strip() and "\n" not in name and "\r" not in name:
+                opener, closer = prefix[-1], suffix[0]
+                if opener not in name and closer not in name:
+                    return True
+    return False
+
+
 _PRELUDE = r'''
 (() => {
   if (typeof window === "undefined" || window.oliviaI18n) return;
@@ -1565,10 +1585,16 @@ _PRELUDE = r'''
     }
     return out;
   };
-  window.oliviaI18n = Object.freeze({lang, set, t, onChange});
+  const COVER_TEMPLATES = __COVER_TEMPLATES__;
+  const coverTemplates = () => COVER_TEMPLATES.slice();
+  window.oliviaI18n = Object.freeze({lang, set, t, onChange, coverTemplates});
 })();
 '''
 
-I18N_JAVASCRIPT = _PRELUDE.replace("__ENGLISH__", json.dumps(EN, ensure_ascii=False, separators=(",", ":")))
+I18N_JAVASCRIPT = (
+    _PRELUDE
+    .replace("__ENGLISH__", json.dumps(EN, ensure_ascii=False, separators=(",", ":")))
+    .replace("__COVER_TEMPLATES__", json.dumps(list(COVER_CONTENT_TEMPLATES), ensure_ascii=False, separators=(",", ":")))
+)
 
-__all__ = ["EN", "I18N_JAVASCRIPT"]
+__all__ = ["COVER_CONTENT_TEMPLATE", "COVER_CONTENT_TEMPLATES", "EN", "I18N_JAVASCRIPT", "is_cover_composer_placeholder"]

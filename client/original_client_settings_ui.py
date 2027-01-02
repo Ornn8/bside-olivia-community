@@ -36,7 +36,8 @@ BOOTSTRAP_JAVASCRIPT = r'''(() => {
       REPLY_REWRITE_FAILED: window.__oliviaReplyFailureMessage("REPLY_REWRITE_FAILED"),
       REPLY_QUALITY_BLOCKED: window.__oliviaReplyFailureMessage("REPLY_QUALITY_BLOCKED"),
       LLM_TIMEOUT: window.__oliviaReplyFailureMessage("LLM_TIMEOUT"),
-      LLM_UNAVAILABLE: window.__oliviaReplyFailureMessage("LLM_UNAVAILABLE")
+      LLM_UNAVAILABLE: window.__oliviaReplyFailureMessage("LLM_UNAVAILABLE"),
+      COVER_SOURCE_REQUIRED: t("请先选好要翻唱的歌，再寄出")
     };
     const message = messages[data?.error_code] || messages[payload?.message];
     if (!message || document.getElementById("olivia-relay-error")) return;
@@ -4025,6 +4026,234 @@ BOOTSTRAP_JAVASCRIPT = r'''(() => {
   });
   const composerCovers = new WeakMap();
   let coverComposer = null;
+  let activeComposerView = null;
+  const composerStore = {
+    initialized: false,
+    mode: 'letter',
+    musicMode: 'original',
+    draft: '',
+    material: null,
+    busy: false,
+    output: 'audio',
+    originalOutput: 'audio',
+    originalIntent: '',
+    originalMusicDraft: null,
+    coverLyrics: '',
+    coverArrangement: '',
+    lyricsOnServer: false,
+    coverStatus: '',
+    coverFile: null,
+    objectUrl: null,
+    images: [],
+    imagesBusy: 0,
+    uploadSeq: 0,
+    sendSeq: 0,
+  };
+  const revokeCoverObjectUrl = () => {
+    if (composerStore.objectUrl) {
+      try { URL.revokeObjectURL(composerStore.objectUrl); } catch (_) {}
+      composerStore.objectUrl = null;
+    }
+  };
+  const hasUnsentCoverDraft = () => Boolean(
+    composerStore.material
+    || composerStore.busy
+    || composerStore.coverLyrics.trim()
+    || composerStore.coverArrangement.trim()
+    || composerStore.output !== 'audio'
+  );
+  const hasUnsentOriginalDraft = () => Boolean(
+    composerStore.originalIntent.trim()
+    || (composerStore.originalOutput || 'audio') !== 'audio'
+    || composerStore.originalMusicDraft !== null
+  );
+  const captureSendSnapshot = (sentMode, content, material) => {
+    activeComposerView?.capture();
+    return {
+      id: ++composerStore.sendSeq,
+      mode: sentMode,
+      content,
+      uploadSeq: composerStore.uploadSeq,
+      coverSourceId: sentMode === 'cover' ? (material.cover_source_id || null) : null,
+      coverLyrics: sentMode === 'cover' ? (material.cover_lyrics ?? '') : '',
+      coverArrangement: sentMode === 'cover' ? composerStore.coverArrangement : '',
+      coverOutput: sentMode === 'cover' ? (material.cover_output || 'audio') : 'audio',
+      originalIntent: sentMode === 'original' ? composerStore.originalIntent : '',
+      originalOutput: sentMode === 'original' ? (material.original_output || 'audio') : 'audio',
+      originalMusicDraft: sentMode === 'original' ? JSON.stringify(composerStore.originalMusicDraft ?? null) : null,
+      imageIds: sentMode === 'letter' && Array.isArray(material.image_ids) ? material.image_ids.slice() : [],
+      priorDraft: composerStore.draft,
+      priorImageIds: sentMode !== 'letter' ? composerStore.images.map(item => item.image_id) : [],
+    };
+  };
+  const clearSentBySnapshot = (snapshot) => {
+    if (!snapshot) return;
+    activeComposerView?.capture();
+    let coverCleared = false;
+    let originalCleared = false;
+    let picturesCleared = false;
+    let returnToLetter = false;
+    if (snapshot.mode === 'cover') {
+      const sameSong = Boolean(snapshot.coverSourceId)
+        && composerStore.material?.cover_source_id === snapshot.coverSourceId
+        && composerStore.uploadSeq === snapshot.uploadSeq;
+      if (sameSong) {
+        composerStore.uploadSeq++;
+        composerStore.busy = false;
+        composerStore.material = null;
+        composerStore.lyricsOnServer = false;
+        composerStore.coverStatus = '';
+        composerStore.coverFile = null;
+        revokeCoverObjectUrl();
+        if (composerStore.coverLyrics === snapshot.coverLyrics) composerStore.coverLyrics = '';
+        if (composerStore.coverArrangement === snapshot.coverArrangement) composerStore.coverArrangement = '';
+        if (composerStore.output === snapshot.coverOutput) composerStore.output = 'audio';
+        coverCleared = true;
+      }
+      if (composerStore.mode !== 'letter') {
+        if (composerStore.draft === snapshot.priorDraft) composerStore.draft = '';
+        if (snapshot.priorImageIds.length) {
+          const abandoned = new Set(snapshot.priorImageIds);
+          const before = composerStore.images.length;
+          composerStore.images = composerStore.images.filter(item => !abandoned.has(item.image_id));
+          if (composerStore.images.length !== before) picturesCleared = true;
+        }
+        if (
+          (composerStore.mode === 'cover' && !hasUnsentCoverDraft())
+          || (composerStore.mode === 'original' && !hasUnsentOriginalDraft())
+        ) {
+          composerStore.mode = 'letter';
+          returnToLetter = true;
+        }
+      }
+    } else if (snapshot.mode === 'original') {
+      const sameIntent = composerStore.originalIntent === snapshot.originalIntent;
+      const sameOutput = (composerStore.originalOutput || 'audio') === snapshot.originalOutput;
+      const sameMusicDraft = JSON.stringify(composerStore.originalMusicDraft ?? null) === snapshot.originalMusicDraft;
+      if (sameIntent) composerStore.originalIntent = '';
+      if (sameOutput) composerStore.originalOutput = 'audio';
+      if (sameMusicDraft) composerStore.originalMusicDraft = null;
+      originalCleared = sameIntent || sameOutput || sameMusicDraft;
+      if (composerStore.mode !== 'letter') {
+        if (composerStore.draft === snapshot.priorDraft) composerStore.draft = '';
+        if (snapshot.priorImageIds.length) {
+          const abandoned = new Set(snapshot.priorImageIds);
+          const before = composerStore.images.length;
+          composerStore.images = composerStore.images.filter(item => !abandoned.has(item.image_id));
+          if (composerStore.images.length !== before) picturesCleared = true;
+        }
+        if (
+          (composerStore.mode === 'original' && !hasUnsentOriginalDraft())
+          || (composerStore.mode === 'cover' && !hasUnsentCoverDraft())
+        ) {
+          composerStore.mode = 'letter';
+          returnToLetter = true;
+        }
+      }
+    } else if (snapshot.mode === 'letter') {
+      if (composerStore.draft === snapshot.content) composerStore.draft = '';
+      if (snapshot.imageIds.length) {
+        const sentIds = new Set(snapshot.imageIds);
+        const before = composerStore.images.length;
+        composerStore.images = composerStore.images.filter(item => !sentIds.has(item.image_id));
+        if (composerStore.images.length !== before) picturesCleared = true;
+      }
+    }
+    activeComposerView?.applyCleared({snapshot, coverCleared, originalCleared, picturesCleared, returnToLetter});
+  };
+  composerStore.createSendSnapshot = captureSendSnapshot;
+  composerStore.confirmSent = clearSentBySnapshot;
+  const syncCoverView = (options) => { activeComposerView?.syncCover(options); };
+  const runCoverTranscribe = async (seq) => {
+    if (composerStore.busy || !composerStore.material) return;
+    activeComposerView?.capture();
+    const runSeq = seq ?? composerStore.uploadSeq;
+    composerStore.busy = true;
+    composerStore.coverStatus = t('正在本地识别歌词，可以切回普通信件继续写信。');
+    syncCoverView();
+    const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 660000);
+    try {
+      const response = await fetch(new URL('/toy/cover/lyrics', apiBase), {
+        method: 'POST', credentials: 'omit', signal: controller.signal,
+        headers: {'Content-Type': 'application/json', [CONFIRM_HEADER]: CONFIRM_VALUE},
+        body: JSON.stringify({source_id: composerStore.material.cover_source_id}),
+      });
+      const result = await response.json();
+      if (!response.ok || result.code !== 0) throw Error('asr');
+      if (runSeq !== composerStore.uploadSeq || !composerStore.material) return;
+      if (result.data.deferred) {
+        composerStore.lyricsOnServer = true;
+        composerStore.coverStatus = t('云端将在生成时识别歌词，也可手动填写。');
+        return;
+      }
+      composerStore.coverLyrics = result.data.lyrics;
+      composerStore.material.cover_language = result.data.language || 'unknown';
+      composerStore.coverStatus = t('歌词已自动识别，请核对并修正。');
+    } catch {
+      if (runSeq === composerStore.uploadSeq) {
+        composerStore.coverStatus = t('未能识别歌词。原曲已保留，可手动填写或重新识别。');
+      }
+    } finally {
+      clearTimeout(timer);
+      if (runSeq === composerStore.uploadSeq) {
+        composerStore.busy = false;
+        syncCoverView();
+      }
+    }
+  };
+  const runCoverUpload = async (selected) => {
+    if (!selected) return;
+    activeComposerView?.capture();
+    if (selected.size > 256 * 1024 * 1024) {
+      composerStore.coverStatus = t('请选择不超过 256 MiB 的音频。');
+      syncCoverView();
+      return;
+    }
+    const seq = ++composerStore.uploadSeq;
+    composerStore.busy = true;
+    composerStore.coverStatus = t('正在上传并检查原曲…');
+    syncCoverView();
+    try {
+      const response = await fetch(new URL('/toy/cover/upload', apiBase), {
+        method: 'POST', credentials: 'omit',
+        headers: {'Content-Type': 'application/octet-stream', [CONFIRM_HEADER]: CONFIRM_VALUE},
+        body: selected,
+      });
+      const result = await response.json();
+      if (!response.ok || result.code !== 0) throw Error('upload');
+      if (seq !== composerStore.uploadSeq) return;
+      activeComposerView?.pauseAudio();
+      revokeCoverObjectUrl();
+      composerStore.coverFile = selected;
+      composerStore.objectUrl = URL.createObjectURL(selected);
+      composerStore.material = {
+        cover_source_id: result.data.source_id,
+        filename: selected.name,
+        cover_language: 'unknown',
+      };
+      composerStore.coverLyrics = '';
+      composerStore.lyricsOnServer = result.data.lyrics_on_server === true;
+      composerStore.busy = false;
+      if (composerStore.lyricsOnServer) {
+        composerStore.coverStatus = t('原曲已准备好。歌词可留空，由云端生成时识别。');
+      } else if (!result.data.asr_available) {
+        composerStore.coverStatus = t('原曲已上传。请导入歌词识别组件，或手动填写歌词。');
+      }
+      syncCoverView({bindAudio: true, syncText: true});
+      if (!composerStore.lyricsOnServer && result.data.asr_available) {
+        await runCoverTranscribe(seq);
+      }
+    } catch {
+      if (seq === composerStore.uploadSeq) {
+        composerStore.coverStatus = t('上传失败，请检查音频文件后重新选择。之前的草稿和原曲仍保留。');
+      }
+    } finally {
+      if (seq === composerStore.uploadSeq) {
+        composerStore.busy = false;
+        syncCoverView();
+      }
+    }
+  };
   const mountCoverComposer = (input) => {
     // The native content element is the anchor, never the full-screen overlay.
     const paper=input.closest('.mail-box-write-dialog-content');
@@ -4032,6 +4261,15 @@ BOOTSTRAP_JAVASCRIPT = r'''(() => {
     if(!paper||!owner)return;
     coverComposer=input;
     if(composerCovers.has(input))return;
+    if(activeComposerView&&activeComposerView.input!==input){
+      activeComposerView.capture();
+      activeComposerView.cleanup();
+    }
+    if(!composerStore.initialized){
+      composerStore.initialized=true;
+      composerStore.draft=input.value;
+    }
+    if(composerStore.mode==='letter')composerStore.draft=input.value;
     if(!document.getElementById('olivia-composer-style')){
       const style=document.createElement('style');style.id='olivia-composer-style';
       style.textContent=`
@@ -4104,25 +4342,29 @@ BOOTSTRAP_JAVASCRIPT = r'''(() => {
         @media(prefers-reduced-motion:reduce){.olivia-compose-grid,.olivia-compose-grid .olivia-compose-body{transition:none!important}}
       `;document.head.append(style);
     }
-    const state={mode:'letter',musicMode:'original',draft:input.value,material:null,busy:false,output:'audio'};
+    const state=composerStore;
     composerCovers.set(input,state);
     const frame=paper.parentElement;
-    const grid=document.createElement('div');grid.className='olivia-compose-grid';grid.dataset.mode='letter';
+    const grid=document.createElement('div');grid.className='olivia-compose-grid';grid.dataset.mode=state.mode;
     const left=document.createElement('section'),right=document.createElement('section');
     left.className=right.className='olivia-compose-pane';
     const cover=document.createElement('div');cover.className='olivia-compose-cover olivia-compose-body';cover.dataset.oliviaCoverPanel='';frame.classList.add('olivia-compose-body');
     const setValue=value=>{input.value=value;input.dispatchEvent(new Event('input',{bubbles:true}))};
     const syncCoverText=()=>{if(state.mode==='cover')setValue(state.material ? t('请翻唱《{name}》。', {name: state.material.filename.replace(/\.[^.]+$/,'')}) : '')};
-    const select=mode=>{
-      if(mode===state.mode)return;
-      if(state.mode==='letter')state.draft=input.value;
+    const applyMode=(mode,initial=false)=>{
+      if(!initial&&mode===state.mode)return;
+      if(!initial){
+        capture();
+        if(state.mode==='letter')state.draft=input.value;
+      }
       state.mode=mode;if(mode!=='letter')state.musicMode=mode;grid.dataset.mode=mode;
       frame.hidden=mode!=='letter';frame.inert=mode!=='letter';music.hidden=mode==='letter';music.inert=mode==='letter';pictures.hidden=mode!=='letter';
       cover.hidden=mode!=='cover';cover.inert=mode!=='cover';original.hidden=mode!=='original';original.inert=mode!=='original';
       normal.setAttribute('aria-expanded',String(mode==='letter'));sing.setAttribute('aria-expanded',String(mode!=='letter'));
       originalTab.setAttribute('aria-pressed',String(mode==='original'));coverTab.setAttribute('aria-pressed',String(mode==='cover'));
-      if(mode==='letter'){audio.pause();setValue(state.draft)}else if(mode==='original'){audio.pause();syncOriginalText()}else syncCoverText();
+      if(mode==='letter'){audio.pause();if(!initial)setValue(state.draft)}else if(mode==='original'){audio.pause();syncOriginalText()}else{syncCover();syncCoverText()}
     };
+    const select=mode=>applyMode(mode,false);
     state.select=select;
     const normal=button(t('普通信件'),()=>select('letter')),sing=button(t('演唱与翻唱'),()=>select(state.musicMode));
     normal.setAttribute('aria-expanded','true');sing.setAttribute('aria-expanded','false');
@@ -4132,12 +4374,15 @@ BOOTSTRAP_JAVASCRIPT = r'''(() => {
     const original=document.createElement('div');original.className='olivia-compose-original';original.hidden=true;
     const intentLabel=document.createElement('label');intentLabel.className='olivia-original-intent';
     const intent=document.createElement('textarea');intent.maxLength=8000;intent.rows=3;intent.placeholder=t('想听什么主题？写下故事、心情，或想对林离说的话…');
+    intent.value=state.originalIntent;
     intentLabel.append(text('strong',t('这次想听她唱什么？')),intent,text('small',t('林离会根据你的想法写词并演唱，完成后送到信箱。')));
-    const syncOriginalText=()=>{if(state.mode==='original')setValue(t('请为我原创演唱一首歌曲。')+intent.value.trim())};intent.addEventListener('input',syncOriginalText);
-    original.append(intentLabel);const musicControls=mountMusicSettings(original,true);
+    const syncOriginalText=()=>{if(state.mode==='original')setValue(t('请为我原创演唱一首歌曲。')+intent.value.trim())};
+    intent.addEventListener('input',()=>{state.originalIntent=intent.value;syncOriginalText()});
+    original.append(intentLabel);
+    const musicDraft={read:()=>state.originalMusicDraft,write:value=>{state.originalMusicDraft=value}};
+    const musicControls=mountMusicSettings(original,true,musicDraft);
     const navigation=document.createElement('div');navigation.className='olivia-compose-navigation';navigation.append(normal,sing);
     // Pictures for her to see go with an ordinary letter. Each is uploaded when chosen and leaves the composer once the letter is sent.
-    state.images=[];state.imagesBusy=0;
     const pictures=document.createElement('div');pictures.className='olivia-compose-pictures';
     const pictureFile=document.createElement('input');pictureFile.type='file';pictureFile.accept='.png,.jpg,.jpeg,.webp';pictureFile.multiple=true;pictureFile.hidden=true;
     pictureFile.addEventListener('cancel',event=>event.stopPropagation());
@@ -4180,39 +4425,94 @@ BOOTSTRAP_JAVASCRIPT = r'''(() => {
       if(!Array.from(event.clipboardData.types||[]).includes('text/plain'))event.preventDefault();
       addPictures(pasted.map(pictureName));
     });
-    pictures.append(addPicture,pictureNote);navigation.append(pictures);
+    pictures.append(addPicture,pictureNote);navigation.append(pictures);showPictures();
     // The song pages carry their own material; an ordinary letter carries its pictures.
     state.attachmentForSend=()=>{
+      capture();
       if(state.mode!=='letter')return state.materialForSend();
       if(state.imagesBusy)throw Error(t('图片还在添加，请稍候再寄出。'));
       return state.images.length?{image_ids:state.images.map(item=>item.image_id)}:null;
-    };
-    // The native dialog empties its draft once the letter is on its way; the pictures go with it.
-    // A failed send keeps the draft, and so the pictures.
-    state.sending=content=>{
-      clearInterval(state.sendingTimer);const until=Date.now()+120000;
-      state.sendingTimer=setInterval(()=>{
-        if(!input.isConnected||!input.value)state.clearPictures();
-        else if(input.value===content&&Date.now()<until)return;
-        clearInterval(state.sendingTimer);
-      },250);
     };
     frame.before(grid);music.append(tabs,original,cover);grid.append(navigation,frame,music,pictureFile);cover.hidden=true;cover.inert=true;
     // Keep full-width content mounted so switching cannot reflow the paper or resize the dialog.
     const sizeBodies=()=>{grid.style.setProperty('--body-width',grid.clientWidth+'px')};
     sizeBodies();const bodyResize=new ResizeObserver(sizeBodies);bodyResize.observe(grid);
-    const status=text('p',t('选择原曲后自动识别歌词，你可以修改后再寄出。'));status.setAttribute('role','status');
+    const defaultCoverStatus=()=>t('选择原曲后自动识别歌词，你可以修改后再寄出。');
+    const status=text('p',state.coverStatus||defaultCoverStatus());status.setAttribute('role','status');
+    state.showCoverNotice=message=>{state.coverStatus=message;status.textContent=message};
     const file=document.createElement('input');file.type='file';file.accept='.wav,.flac,.mp3,.m4a,.ogg';file.hidden=true;
     // File-picker cancellation bubbles as "cancel"; it must not close the letter dialog.
     file.addEventListener('cancel',event=>event.stopPropagation());
     file.addEventListener('click',event=>event.stopPropagation());
     const filename=text('span',t('未选择原曲'));filename.className='olivia-cover-name';
     const choose=button(t('选择原曲'),()=>file.click());
-    const remove=button(t('移除'),()=>{if(state.busy)return;audio.pause();state.material=null;lyrics.value='';file.value='';filename.textContent=t('未选择原曲');choose.textContent=t('选择原曲');player.hidden=true;syncCoverText();update()});
+    const audio=new Audio();audio.preload='metadata';let audioTier=-1,cleaned=false;
+    const coverSourceUrl=id=>new URL('/toy/cover/source/'+id+'.wav',apiBase).href;
+    const clearAudioElement=()=>{audio.pause();audio.removeAttribute('src');audio.load();audioTier=-1;player.hidden=true};
+    const bindAudio=()=>{
+      if(!state.material){clearAudioElement();return false}
+      player.hidden=false;
+      if(state.objectUrl){audio.src=state.objectUrl;audioTier=0;return true}
+      if(state.coverFile){state.objectUrl=URL.createObjectURL(state.coverFile);audio.src=state.objectUrl;audioTier=1;return true}
+      audio.removeAttribute('src');audioTier=1;return Boolean(state.material.cover_source_id);
+    };
+    const reloadAudio=async(allowRemote=true)=>{
+      if(!state.material)return false;
+      if(audioTier<1&&state.coverFile){
+        revokeCoverObjectUrl();
+        state.objectUrl=URL.createObjectURL(state.coverFile);
+        audio.src=state.objectUrl;audio.load();audioTier=1;return true;
+      }
+      if(allowRemote&&audioTier<2&&state.material.cover_source_id){
+        const sourceId=state.material.cover_source_id;
+        audioTier=2;
+        try{
+          const response=await fetch(coverSourceUrl(sourceId),{credentials:'omit',headers:{[CONFIRM_HEADER]:CONFIRM_VALUE}});
+          if(!response.ok)return false;
+          const blob=await response.blob();
+          if(!state.material||state.material.cover_source_id!==sourceId)return false;
+          revokeCoverObjectUrl();
+          state.objectUrl=URL.createObjectURL(blob);
+          audio.src=state.objectUrl;audio.load();
+          return true;
+        }catch{return false}
+      }
+      return false;
+    };
+    audio.addEventListener('error',()=>{if(cleaned||!state.material||!audio.getAttribute('src'))return;void reloadAudio(false)});
+    const remove=button(t('移除'),()=>{
+      if(state.busy)return;
+      state.uploadSeq++;
+      state.material=null;state.coverLyrics='';state.lyricsOnServer=false;state.coverFile=null;state.coverStatus='';
+      revokeCoverObjectUrl();clearAudioElement();
+      lyrics.value='';file.value='';filename.textContent=t('未选择原曲');choose.textContent=t('选择原曲');
+      status.textContent=defaultCoverStatus();
+      syncCoverText();update();
+    });
     const sourceRow=document.createElement('div');sourceRow.className='olivia-cover-row';sourceRow.append(choose,filename,remove,file);
-    const audio=new Audio();audio.preload='metadata';let objectUrl=null;
     const player=document.createElement('div');player.className='olivia-cover-row';player.hidden=true;
-    const play=button('▶',async()=>{if(audio.paused){waveCleanup?.start();try{await audio.play()}catch{status.textContent=t('原曲暂时无法播放，请重新选择文件。')}}else audio.pause()});play.className+=' olivia-cover-play';play.setAttribute('aria-label',t('播放原曲'));
+    const play=button('▶',async()=>{
+      if(audio.paused){
+        waveCleanup?.start();
+        if(!audio.getAttribute('src'))bindAudio();
+        if(!audio.getAttribute('src')){
+          if(!await reloadAudio(true)){
+            state.coverStatus=t('原曲暂时无法播放，请重新选择文件。');
+            status.textContent=state.coverStatus;
+            return;
+          }
+        }
+        while(true){
+          try{await audio.play();return}
+          catch{
+            if(await reloadAudio(true))continue;
+            state.coverStatus=t('原曲暂时无法播放，请重新选择文件。');
+            status.textContent=state.coverStatus;
+            return;
+          }
+        }
+      }else audio.pause();
+    });play.className+=' olivia-cover-play';play.setAttribute('aria-label',t('播放原曲'));
     const wave=document.createElement('div');wave.className='olivia-cover-wave';
     const seek=document.createElement('input');seek.type='range';seek.min=0;seek.max=0;seek.step='.1';seek.value=0;seek.setAttribute('aria-label',t('原曲播放进度'));seek.oninput=()=>{audio.currentTime=Number(seek.value)};
     const time=text('span','0:00 / 0:00');time.className='olivia-cover-time';
@@ -4221,32 +4521,52 @@ BOOTSTRAP_JAVASCRIPT = r'''(() => {
     ['play','pause','ended','loadedmetadata','timeupdate'].forEach(name=>audio.addEventListener(name,playback));
     player.append(play,wave,time);const waveCleanup=window.__oliviaLetterWave?.(wave,seek,audio,'');
     const lyrics=document.createElement('textarea');lyrics.maxLength=30000;lyrics.setAttribute('aria-label',t('翻唱歌词'));lyrics.placeholder=t('选择原曲后自动识别，也可手动填写歌词。');
+    lyrics.value=state.coverLyrics;
+    lyrics.addEventListener('input',()=>{state.coverLyrics=lyrics.value});
     // She sings the song over a new arrangement; the user may describe that arrangement in their own words.
     const arrangementLabel=document.createElement('label');arrangementLabel.className='olivia-cover-arrangement';arrangementLabel.style.cssText='display:grid;gap:6px;margin:12px 0';
     const arrangement=document.createElement('input');arrangement.type='text';arrangement.maxLength=200;arrangement.setAttribute('aria-label',t('编曲风格'));
     arrangement.placeholder=t('可不填。例如：古风，二胡和竹笛；或：钢琴抒情，弦乐铺底');
     arrangement.style.cssText='width:100%;padding:8px;border:1px solid #8886;border-radius:8px;background:transparent;color:inherit';
+    arrangement.value=state.coverArrangement;
+    arrangement.addEventListener('input',()=>{state.coverArrangement=arrangement.value});
     arrangementLabel.append(text('span',t('编曲风格（可选）')),arrangement);
-    const transcribe=async()=>{
-      if(state.busy||!state.material)return;
-      state.busy=true;update();status.textContent=t('正在本地识别歌词，可以切回普通信件继续写信。');
-      const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),660000);
-      try{
-        const response=await fetch(new URL('/toy/cover/lyrics',apiBase),{method:'POST',credentials:'omit',signal:controller.signal,
-          headers:{'Content-Type':'application/json',[CONFIRM_HEADER]:CONFIRM_VALUE},body:JSON.stringify({source_id:state.material.cover_source_id})});
-        const result=await response.json();if(!response.ok||result.code!==0)throw Error('asr');
-        if(result.data.deferred){state.lyricsOnServer=true;status.textContent=t('云端将在生成时识别歌词，也可手动填写。');return}
-        lyrics.value=result.data.lyrics;state.material.cover_language=result.data.language||'unknown';status.textContent=t('歌词已自动识别，请核对并修正。');
-      }catch{status.textContent=t('未能识别歌词。原曲已保留，可手动填写或重新识别。')}
-      finally{clearTimeout(timer);state.busy=false;update()}
-    };
-    const recognize=button(t('重新识别'),()=>void transcribe());
+    const recognize=button(t('重新识别'),()=>void runCoverTranscribe());
     const labelRow=document.createElement('div');labelRow.className='olivia-cover-row';labelRow.append(text('span',t('歌词')),recognize);
     const options=document.createElement('div');options.className='olivia-cover-options';
-    for(const [mode,label] of [['audio',t('音频回信')],['video',t('视频回信')]]){const item=button(label,()=>{state.output=mode;for(const node of options.children)node.setAttribute('aria-pressed',String(node===item))});item.setAttribute('aria-pressed',String(mode==='audio'));options.append(item)}
-    const update=()=>{choose.disabled=remove.disabled=lyrics.disabled=state.busy;remove.hidden=!state.material;recognize.hidden=state.lyricsOnServer===true;recognize.disabled=state.busy||!state.material};
+    const syncOutputButtons=(container,current)=>{for(const node of container.querySelectorAll('button'))node.setAttribute('aria-pressed',String(node.dataset.output===current))};
+    for(const [mode,label] of [['audio',t('音频回信')],['video',t('视频回信')]]){
+      const item=button(label,()=>{state.output=mode;syncOutputButtons(options,state.output)});
+      item.dataset.output=mode;item.setAttribute('aria-pressed',String(mode===state.output));options.append(item);
+    }
+    const update=()=>{
+      choose.disabled=remove.disabled=lyrics.disabled=state.busy;
+      remove.hidden=!state.material;
+      recognize.hidden=state.lyricsOnServer===true;
+      recognize.disabled=state.busy||!state.material;
+    };
+    const syncCover=({bindAudio:rebind=false,syncText=false}={})=>{
+      filename.textContent=state.material?state.material.filename:t('未选择原曲');
+      choose.textContent=state.material?t('更换原曲'):t('选择原曲');
+      lyrics.placeholder=state.lyricsOnServer?t('可留空，由云端生成时识别；也可手动填写歌词。'):t('选择原曲后自动识别，也可手动填写歌词。');
+      if(lyrics.value!==state.coverLyrics)lyrics.value=state.coverLyrics;
+      if(arrangement.value!==state.coverArrangement)arrangement.value=state.coverArrangement;
+      status.textContent=state.coverStatus||defaultCoverStatus();
+      syncOutputButtons(options,state.output);
+      if(rebind||!state.material)bindAudio();
+      if(syncText)syncCoverText();
+      update();
+    };
+    const capture=()=>{
+      state.coverLyrics=lyrics.value;
+      state.coverArrangement=arrangement.value;
+      state.originalIntent=intent.value;
+      musicControls.snapshot?.();
+    };
     state.materialForSend=()=>{
+      capture();
       if(state.mode==='original')return {original_output:state.originalOutput||'audio',music_options:musicControls.read()};
+      if(state.mode!=='cover')return null;
       if(state.busy)throw Error(t('原曲还在准备中，请稍候再寄出。'));
       if(!state.material)throw Error(t('请先选择原曲。'));
       if(!lyrics.value.trim()&&!state.lyricsOnServer){lyrics.focus();throw Error(t('请填写或识别歌词后再寄出。'))}
@@ -4255,39 +4575,57 @@ BOOTSTRAP_JAVASCRIPT = r'''(() => {
       return {...state.material,cover_lyrics:lyrics.value,cover_output:state.output,cover_options};
     };
     file.onchange=async()=>{
-      const selected=file.files[0];if(!selected)return;
-      if(selected.size>256*1024*1024){status.textContent=t('请选择不超过 256 MiB 的音频。');file.value='';return}
-      state.busy=true;update();status.textContent=t('正在上传并检查原曲…');
-      try{
-        const response=await fetch(new URL('/toy/cover/upload',apiBase),{method:'POST',credentials:'omit',headers:{'Content-Type':'application/octet-stream',[CONFIRM_HEADER]:CONFIRM_VALUE},body:selected});
-        const result=await response.json();if(!response.ok||result.code!==0)throw Error('upload');
-        audio.pause();if(objectUrl)URL.revokeObjectURL(objectUrl);objectUrl=URL.createObjectURL(selected);audio.src=objectUrl;player.hidden=false;
-        state.material={cover_source_id:result.data.source_id,filename:selected.name,cover_language:'unknown'};lyrics.value='';filename.textContent=selected.name;choose.textContent=t('更换原曲');syncCoverText();
-        state.busy=false;
-        state.lyricsOnServer=result.data.lyrics_on_server===true;
-        lyrics.placeholder=state.lyricsOnServer?t('可留空，由云端生成时识别；也可手动填写歌词。'):t('选择原曲后自动识别，也可手动填写歌词。');
-        if(state.lyricsOnServer)status.textContent=t('原曲已准备好。歌词可留空，由云端生成时识别。');
-        else if(result.data.asr_available)await transcribe();else status.textContent=t('原曲已上传。请导入歌词识别组件，或手动填写歌词。');
-      }catch{status.textContent=t('上传失败，请检查音频文件后重新选择。之前的草稿和原曲仍保留。')}
-      finally{state.busy=false;file.value='';update()}
+      const selected=file.files[0];file.value='';
+      if(!selected)return;
+      await runCoverUpload(selected);
     };
     cover.append(status,sourceRow,player,labelRow,lyrics,arrangementLabel,options,text('p',t('翻唱完成后会出现在信箱中，也可收藏到曲库。')));
     const originalOutput=document.createElement('div');originalOutput.className='olivia-cover-options';
     originalOutput.append(text('span',t('回信形式')));
-    for(const [value,label] of [['audio',t('音频回信')],['video',t('视频回信')]]){const item=button(label,()=>{state.originalOutput=value;for(const node of originalOutput.querySelectorAll('button'))node.setAttribute('aria-pressed',String(node===item))});item.setAttribute('aria-pressed',String(value==='audio'));originalOutput.append(item)}
+    for(const [value,label] of [['audio',t('音频回信')],['video',t('视频回信')]]){
+      const item=button(label,()=>{state.originalOutput=value;syncOutputButtons(originalOutput,state.originalOutput||'audio')});
+      item.dataset.output=value;item.setAttribute('aria-pressed',String(value===(state.originalOutput||'audio')));originalOutput.append(item);
+    }
     original.append(originalOutput);
-    const hint=text('p',t('切换保留内容 · 寄出当前展开的内容'));hint.className='olivia-compose-hint';grid.after(hint);update();
+    const hint=text('p',t('切换保留内容 · 寄出当前展开的内容'));hint.className='olivia-compose-hint';grid.after(hint);
+    syncCover({bindAudio:Boolean(state.material)});
+    applyMode(state.mode,true);
     const shell=owner.closest('[role="dialog"],.el-dialog')||owner.parentElement;
     const clear=Array.from(shell.querySelectorAll('button')).find(node=>node.textContent.trim()===t('清空'));
     clear?.addEventListener('click',event=>{
       if(state.mode==='letter'){state.clearPictures();return}
       event.preventDefault();event.stopImmediatePropagation();
-      if(state.mode==='original'){intent.value='';syncOriginalText();return}
-      if(state.busy){status.textContent=t('原曲仍在准备中，请完成后再清空。');return}
-      remove.click();status.textContent=t('翻唱内容已清空，普通信件草稿保留。');
+      if(state.mode==='original'){intent.value='';state.originalIntent='';syncOriginalText();return}
+      if(state.busy){state.coverStatus=t('原曲仍在准备中，请完成后再清空。');status.textContent=state.coverStatus;return}
+      arrangement.value='';state.coverArrangement='';
+      remove.click();state.coverStatus=t('翻唱内容已清空，普通信件草稿保留。');status.textContent=state.coverStatus;
     },true);
-    // Release only this editor's media when the native composer is removed.
-    const dispose=new MutationObserver(()=>{if(grid.isConnected)return;audio.pause();waveCleanup?.();bodyResize.disconnect();clearInterval(state.sendingTimer);if(objectUrl)URL.revokeObjectURL(objectUrl);dispose.disconnect()});dispose.observe(document.body,{childList:true,subtree:true});
+    const cleanup=()=>{
+      if(cleaned)return;
+      cleaned=true;
+      audio.pause();audio.removeAttribute('src');audio.load();waveCleanup?.();bodyResize.disconnect();dispose.disconnect();
+      if(activeComposerView===view)activeComposerView=null;
+    };
+    const applyCleared=({snapshot,coverCleared,originalCleared,picturesCleared,returnToLetter})=>{
+      if(coverCleared)syncCover({bindAudio:true,syncText:!returnToLetter&&state.mode==='cover'});
+      if(originalCleared){
+        if(intent.value!==state.originalIntent)intent.value=state.originalIntent;
+        syncOutputButtons(originalOutput,state.originalOutput||'audio');
+        if(state.originalMusicDraft===null)musicControls.reset?.();
+      }
+      if(picturesCleared){
+        pictureNote.textContent='';
+        showPictures();
+      }
+      if(returnToLetter){
+        applyMode('letter',true);
+        if(input.value===snapshot.content||input.value===t('请为我原创演唱一首歌曲。'))setValue(state.draft);
+      }
+    };
+    const view={input,capture,cleanup,syncCover,applyCleared,pauseAudio:()=>audio.pause()};
+    activeComposerView=view;
+    // Release only this editor's DOM/media bindings when the native composer is removed; keep draft data for rebuild.
+    const dispose=new MutationObserver(()=>{if(grid.isConnected)return;capture();cleanup()});dispose.observe(document.body,{childList:true,subtree:true});
   };
   window.__oliviaPrepareLetterRoute = async (config) => {
     const endpoint = new URL(config.url, config.baseURL || apiBase);
@@ -4308,6 +4646,34 @@ BOOTSTRAP_JAVASCRIPT = r'''(() => {
     let attachment=null;
     try{if(editor)attachment=editor.attachmentForSend()}
     catch(error){error.config=config;throw error}
+    const isCoverPlaceholder=(value)=>{
+      if(typeof value!=='string')return false;
+      const trimmed=value.trim();
+      const marker='\0';
+      const templates=window.oliviaI18n?.coverTemplates
+        ? window.oliviaI18n.coverTemplates().map(tpl=>tpl.replace('{name}',marker))
+        : [t('请翻唱《{name}》。',{name:marker}),__COVER_EN_TEMPLATE__];
+      for(const tpl of templates){
+        const idx=tpl.indexOf(marker);
+        if(idx<0)continue;
+        const prefix=tpl.slice(0,idx),suffix=tpl.slice(idx+marker.length);
+        if(trimmed.startsWith(prefix)&&trimmed.endsWith(suffix)&&trimmed.length>=prefix.length+suffix.length){
+          const name=trimmed.slice(prefix.length,suffix.length?trimmed.length-suffix.length:trimmed.length);
+          const opener=prefix.slice(-1),closer=suffix.slice(0,1);
+          if(name.trim()&&!/[\r\n]/.test(name)&&!name.includes(opener)&&!name.includes(closer))return true;
+        }
+      }
+      return false;
+    };
+    const rejectMissingCover=()=>{
+      const message=t('请先选好要翻唱的歌，再寄出');
+      editor?.select('cover');
+      editor?.showCoverNotice?.(message);
+      throw Object.assign(new Error(message),{config,code:'ERR_CANCELED',__CANCEL__:true});
+    };
+    if(!resending && isCoverPlaceholder(body.content) && !attachment?.cover_source_id && !body.material?.cover_source_id){
+      rejectMissingCover();
+    }
     const requireUnchangedComposer=()=>{
       if(!attachment)return;
       let current;
@@ -4361,8 +4727,13 @@ BOOTSTRAP_JAVASCRIPT = r'''(() => {
         MEM0_IMPORT_FAILED:t("长期记忆运行组件缺失或无法加载。请在本地陪伴中修复长期记忆组件后重试。"),
         REPLY_ROUTE_INVALID_CONTENT:t("信件内容无法用于检测回信形式，请检查后重试。"),
         VIDEO_TRIAGE_UNAVAILABLE:t("回信形式检测服务暂不可用，请重试；若持续出现，请导出诊断包。"),
-        REPLY_ROUTE_PREVIEW_EXPIRED:t("检测期间回信设置发生变化，请重新寄出。")};
+        REPLY_ROUTE_PREVIEW_EXPIRED:t("检测期间回信设置发生变化，请重新寄出。"),
+        COVER_SOURCE_REQUIRED:t("请先选好要翻唱的歌，再寄出")};
       const code = /^[A-Z][A-Z0-9_]{0,95}$/.test(error.message || "") ? error.message : null;
+      if (!resending && code === "COVER_SOURCE_REQUIRED") {
+        editor?.select('cover');
+        editor?.showCoverNotice?.(messages.COVER_SOURCE_REQUIRED);
+      }
       const fallback = error.name === "AbortError" ? t("回信形式检测超时，请稍后重试。")
         : error instanceof TypeError ? t("无法连接回信形式检测服务，请检查本地服务是否运行。")
         : t("回信形式检测失败，请导出诊断包。");
@@ -4385,8 +4756,7 @@ BOOTSTRAP_JAVASCRIPT = r'''(() => {
     const material = {...(body.material || {}), ...(attachment || {}), route_preview_token: preview.token};
     delete material.filename;
     if (!resending && preview.requires_cover_audio && !material.cover_source_id) {
-      editor?.select('cover');
-      throw Object.assign(new Error(t("请在翻唱页选择原曲并确认歌词，再点击寄出。")),{config,code:"ERR_CANCELED",__CANCEL__:true});
+      rejectMissingCover();
     }
     delete material.route_allow_once;
     delete material.route_video_once;
@@ -4397,7 +4767,27 @@ BOOTSTRAP_JAVASCRIPT = r'''(() => {
     if (once) material.route_allow_once = once;
     if (videoOnce) material.route_video_once = videoOnce;
     config.data = {...body, material};
-    if (attachment?.image_ids) editor.sending(body.content);
+    if (editor && typeof editor.createSendSnapshot === 'function') {
+      const snapshot = editor.createSendSnapshot(composerMode, body.content, material);
+      const prior = config.transformResponse;
+      const transforms = Array.isArray(prior) ? prior.slice() : typeof prior === 'function' ? [prior] : [];
+      let settled = false;
+      transforms.push((data, _headers, status) => {
+        if (!settled) {
+          settled = true;
+          let parsed = data;
+          if (typeof parsed === 'string') {
+            try { parsed = JSON.parse(parsed); } catch (_) { parsed = null; }
+          }
+          const httpOk = typeof status !== 'number' || (status >= 200 && status < 300);
+          if (httpOk && parsed && typeof parsed === 'object' && parsed.code === 0) {
+            try { editor.confirmSent(snapshot); } catch (_) {}
+          }
+        }
+        return data;
+      });
+      config.transformResponse = transforms;
+    }
     return config;
   };
   const mountProactiveSetting = (section) => {
@@ -5287,13 +5677,22 @@ BOOTSTRAP_JAVASCRIPT = r'''(() => {
     if(window.location.hash===WARDROBE_ROUTE)void native.router.replace('/world/wardrobe');
   };
 
-  const mountMusicSettings = (section, composer=false) => {
+  const mountMusicSettings = (section, composer=false, draft=null) => {
     const panel=document.createElement("section");
     panel.setAttribute("data-olivia-music-settings","true");
     panel.style.cssText="border-top:1px solid #8884;padding-top:24px;display:flex;flex-direction:column;gap:16px";
     if(!composer)panel.append(text("h3",t("原创音乐"),"text-title-m"),text("p",t("调整下一首原创歌曲。保留演唱风格和参考音色，不影响翻唱。"),"text-text-secondary text-body-m"));
     const form=document.createElement("form");form.style.cssText="display:flex;flex-direction:column;gap:16px";
-    const fields={};let defaults=null,busy=false,limits=null;
+    const fields={};let defaults=null,savedOptions=null,busy=false,limits=null,baseline=null,dirty=false;
+    const rawValues=()=>{const out={};for(const [name,input] of Object.entries(fields))out[name]=input.type==='checkbox'?input.checked:input.value;return out;};
+    const saveDraft=()=>{if(!draft)return;dirty=true;draft.write(rawValues());};
+    const snapshot=()=>{
+      if(!draft)return;
+      const current=rawValues();
+      if(dirty||(baseline&&Object.keys(current).some(key=>current[key]!==baseline[key]))){
+        dirty=true;draft.write(current);
+      }
+    };
     const field=(parent,name,label,type,help)=>{
       const row=document.createElement("label");row.style.cssText="display:flex;flex-direction:column;gap:8px";
       const input=document.createElement(type==="textarea"?"textarea":type==="select"?"select":"input");
@@ -5313,7 +5712,7 @@ BOOTSTRAP_JAVASCRIPT = r'''(() => {
     const advanced=document.createElement('details');advanced.append(text('summary',t('进阶音乐参数')));form.append(advanced);
     const title=field(advanced,'title',t('歌曲标题'),'text',t('留空使用默认标题'));title.maxLength=80;
     const duration=field(advanced,'duration',t('目标时长（秒）'),'number',t('留空随机 180–270 秒；填写 180–270，实际时长以生成结果为准。'));duration.min=180;duration.max=270;duration.step=1;
-    const automatic=button(t('改为服务自动时长'),()=>{if(!busy){duration.value='';applyLimits();status.textContent=t('已改为服务自动时长，保存后生效。');}});automatic.hidden=true;duration.parentElement.after(automatic);
+    const automatic=button(t('改为服务自动时长'),()=>{if(!busy){duration.value='';applyLimits();saveDraft();status.textContent=t('已改为服务自动时长，保存后生效。');}});automatic.hidden=true;duration.parentElement.after(automatic);
     const negative=field(advanced,'negative_tags',t('避免的风格或元素'),'textarea',t('例如：重金属、尖锐高音；多个项目用逗号分隔。'));negative.maxLength=1000;
     for(const [name,label,help] of [['style_weight',t('风格遵循度'),t('0–1，越高越贴近音乐描述；留空使用服务默认值。')],['weirdness_constraint',t('创意偏离度'),t('0–1，越高越允许偏离常规；留空使用服务默认值。')]]){const input=field(advanced,name,label,'number',help);input.min=0;input.max=1;input.step=0.01;}
     const status=text("p",t("正在读取音乐设置…"),"text-text-secondary text-body-m");status.setAttribute("role","status");
@@ -5332,7 +5731,7 @@ BOOTSTRAP_JAVASCRIPT = r'''(() => {
       if(limits?.duration_control===false&&duration.value!=='')errors.push(t('当前服务不支持已保存的目标时长，请点击“改为服务自动时长”后保存。'));
       return errors;
     };
-    const fill=options=>{for(const [name,input] of Object.entries(fields)){if(input.type==="checkbox")input.checked=options[name];else input.value=options[name]??"";}applyLimits();};
+    const fill=(options,recordBaseline=true)=>{for(const [name,input] of Object.entries(fields)){if(input.type==="checkbox")input.checked=Boolean(options[name]);else input.value=options[name]??"";}applyLimits();if(recordBaseline)baseline=rawValues();};
     const setBusy=value=>{busy=value;for(const el of form.querySelectorAll("input,textarea,select,button"))el.disabled=value;applyLimits();};
     const readOptions=()=>{
       if(busy||!defaults)throw Error(t('音乐参数尚未读取，请稍候或重新打开写信窗口。'));
@@ -5344,10 +5743,13 @@ BOOTSTRAP_JAVASCRIPT = r'''(() => {
     const load=async()=>{
       if(busy)return;setBusy(true);
       try{if(!setupSessionToken)await requestSetup(SETUP_STATUS_PATH);
-        const result=await requestSetup("/toy/generation/action",{action:"music_settings_status"});defaults=result.defaults;limits=result.original_music_input_limits||null;
+        const result=await requestSetup("/toy/generation/action",{action:"music_settings_status"});defaults=result.defaults;savedOptions=result.options||defaults;limits=result.original_music_input_limits||null;
         const musicPrice=result.original_music_retail_price;
         const durationHint=limits?.duration_control===false?t('当前服务自动决定原创歌曲时长，实际时长以生成结果为准。')+(musicPrice?t('原创单曲每首 ¥{min}–{max}，提交时锁定随机报价。', {min: (musicPrice.min_cents/100).toFixed(2), max: (musicPrice.max_cents/100).toFixed(2)}):''):result.original_music_provider==='suno_v6'?t("默认目标时长随机为3–4分半，可在进阶设置指定，实际时长以生成结果为准。原创单曲按时长收费 ¥2–3，含小幅随机浮动，最高 ¥3。"):result.original_music_provider==='unavailable'?t("暂时无法确认服务时长，请连接后重新读取。"):t("当前服务沿用约 110 秒原创方案。");
-        fill(result.options||defaults);status.textContent=result.error_code?t("原设置无法读取，请检查参数。"):conflicts().join(' ')||durationHint+t("音乐描述随{target}生效。", {target: composer?t("这封信"):t("下一首原创歌曲")});
+        const saved=draft?.read();
+        fill(saved||result.options||defaults);
+        if(saved)dirty=true;
+        status.textContent=result.error_code?t("原设置无法读取，请检查参数。"):conflicts().join(' ')||durationHint+t("音乐描述随{target}生效。", {target: composer?t("这封信"):t("下一首原创歌曲")});
       }catch(_){status.textContent=t("音乐设置读取失败，请重新读取。");}finally{setBusy(false);save.disabled=!defaults;}
     };
     const save=button(t("保存音乐设置"),async()=>{
@@ -5358,10 +5760,16 @@ BOOTSTRAP_JAVASCRIPT = r'''(() => {
       catch(_){status.textContent=t("保存失败，请检查参数后重试；原设置未改动。");}finally{setBusy(false);}
     });save.disabled=true;
     if(!composer)controls.append(save);
-    controls.append(button(t("恢复推荐参数"),()=>{if(!busy&&defaults){fill(defaults);status.textContent=composer?t("已恢复推荐参数。"):t("已填入推荐参数，保存后生效。");}}));
+    controls.append(button(t("恢复推荐参数"),()=>{if(!busy&&defaults){fill(defaults);saveDraft();status.textContent=composer?t("已恢复推荐参数。"):t("已填入推荐参数，保存后生效。");}}));
     if(!composer)controls.append(button(t("重新读取"),load));
+    if(draft){
+      const existing=draft.read();
+      if(existing){fill(existing,false);dirty=true;}
+      form.addEventListener("input",saveDraft);
+      form.addEventListener("change",saveDraft);
+    }
     form.addEventListener("submit",event=>event.preventDefault());form.append(controls,status);panel.append(form);section.append(panel);void load();
-    return {read:readOptions};
+    return {read:readOptions,snapshot,reset:()=>{dirty=false;draft?.write(null);const base=savedOptions||defaults;if(base)fill(base);}};
   };
 
   const mountDiagnosticExport = (section) => {
@@ -6442,7 +6850,12 @@ BOOTSTRAP_JAVASCRIPT = r'''
 })();
 ''' + BOOTSTRAP_JAVASCRIPT
 
-from runtime.ui_i18n import I18N_JAVASCRIPT as _I18N_JAVASCRIPT
+import json as _json
+from runtime.ui_i18n import (
+    COVER_CONTENT_TEMPLATE as _COVER_CONTENT_TEMPLATE,
+    EN as _UI_EN,
+    I18N_JAVASCRIPT as _I18N_JAVASCRIPT,
+)
 from runtime.native_piano_ui import JAVASCRIPT as _PIANO_JAVASCRIPT
 from runtime.call_ui import JAVASCRIPT as _CALL_JAVASCRIPT
 from runtime.update_ui import JAVASCRIPT as _UPDATE_JAVASCRIPT
@@ -6454,6 +6867,10 @@ def _isolated(script: str) -> str:
     return 'try {' + script + '} catch (error) { console.error(error); }\n'
 
 
+BOOTSTRAP_JAVASCRIPT = BOOTSTRAP_JAVASCRIPT.replace(
+    "__COVER_EN_TEMPLATE__",
+    _json.dumps(_UI_EN[_COVER_CONTENT_TEMPLATE].replace("{name}", "\0"), ensure_ascii=False),
+)
 BOOTSTRAP_JAVASCRIPT = (_isolated(_I18N_JAVASCRIPT) + _isolated(_CALL_JAVASCRIPT) + _isolated(_PIANO_JAVASCRIPT) + _isolated(_UPDATE_JAVASCRIPT)
                         + BOOTSTRAP_JAVASCRIPT)
 

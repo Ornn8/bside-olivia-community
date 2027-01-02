@@ -2589,6 +2589,46 @@ async def handler(request: web.Request):
             return web.FileResponse(target, headers={"Content-Type": "audio/wav" if target.suffix == ".wav" else "video/mp4", **CORS_HEADERS(request)})
         except LocalSongError:
             return web.Response(status=404)
+    if request.path.startswith("/toy/cover/source/"):
+        origin = request.headers.get("Origin", "")
+        if origin and not origin_allowed(origin):
+            return web.Response(status=403)
+        if request.method == "OPTIONS":
+            return web.Response(status=204, headers=CORS_HEADERS(request))
+        if request.method not in {"GET", "HEAD"}:
+            return web.Response(status=405)
+        if request.headers.get("X-Olivia-Companion-Action") != "confirmed":
+            return web.Response(status=403)
+        fetch_site = request.headers.get("Sec-Fetch-Site", "").strip().lower()
+        if not origin and fetch_site and fetch_site != "same-origin":
+            return web.Response(status=403)
+        referer = request.headers.get("Referer", "")
+        if not origin and referer:
+            from urllib.parse import urlsplit
+            parsed_ref = urlsplit(referer)
+            ref_origin = f"{parsed_ref.scheme}://{parsed_ref.netloc}" if parsed_ref.scheme and parsed_ref.netloc else ""
+            if not origin_allowed(ref_origin):
+                return web.Response(status=403)
+        from runtime.media.cover_upload import source_path
+        root = _local_data_root()
+        if root is None:
+            return web.Response(status=503)
+        name = request.path.removeprefix("/toy/cover/source/")
+        if "/" in name or "\\" in name or not name.endswith(".wav"):
+            return web.Response(status=404)
+        try:
+            target = source_path(root, name.removesuffix(".wav"))
+        except ValueError:
+            return web.Response(status=404)
+        return web.FileResponse(
+            target,
+            headers={
+                "Content-Type": "audio/wav",
+                "Cache-Control": "no-store",
+                "Cross-Origin-Resource-Policy": "same-origin",
+                **CORS_HEADERS(request),
+            },
+        )
     if request.path.startswith("/toy/media/"):
         return await _media_handler(request)
     path = request.path  # /toy/xxx
@@ -4956,6 +4996,15 @@ def _original_request_route(material):
         direct_response_sufficient=False, music_materially_better=True)
 
 
+def _cover_source_required_error():
+    return err(400, "COVER_SOURCE_REQUIRED", {
+        "status": "FAILED",
+        "error_code": "COVER_SOURCE_REQUIRED",
+        "retryable": False,
+        "requires_cover_audio": True,
+    })
+
+
 def _cover_request_route(material):
     from runtime.media.cover_options import validate
     validate(material.get('cover_options', {}))
@@ -5918,6 +5967,8 @@ async def route(
         return ok({})
     if p == "/toy/letter/route-preview":
         from letter_triage import explicitly_requested_route
+        from runtime.ui_i18n import is_cover_composer_placeholder
+        resending_original = None
         if body.get('letter_id') is not None:
             original = next((row for row in store.letters if row.get('letter_id') == body['letter_id']), None)
             if original is None:
@@ -5933,10 +5984,37 @@ async def route(
                 return err(409, 'LETTER_IN_PROGRESS', {'error_code': 'LETTER_IN_PROGRESS'})
             if original.get('letter_status') != 'FAILED':
                 return err(409, 'LETTER_RESEND_NOT_ALLOWED', {})
-            body = {**original.get('material', {}), 'content': original.get('content', '')}
+            resending_original = original
+            original_material = original.get('material') if isinstance(original.get('material'), dict) else {}
+            body = {**original_material, 'content': original.get('content', '')}
         content = body.get("content")
         if not isinstance(content, str) or not content.strip() or len(content) > 10000:
             return err(400, "INVALID_CONTENT", {})
+        if not body.get("cover_source_id") and (
+            is_cover_composer_placeholder(content)
+            or (resending_original is not None and resending_original.get("music_provider") == "ace_step_xl_cover")
+        ):
+            if resending_original is not None:
+                return _cover_source_required_error()
+            return ok({
+                "token": "",
+                "requested_route": None,
+                "video_enabled": False,
+                "image_enabled": video_reply_settings_store.image_snapshot().get("enabled", False),
+                "image_requested": False,
+                "requires_cover_audio": True,
+                "needs_confirmation": False,
+                "needs_video_confirmation": False,
+                "ready": True,
+                "readiness": {},
+                "reply_mode": ReplyMode.SINGING_VIDEO.value,
+            })
+        if resending_original is not None and body.get("cover_source_id") is not None:
+            from runtime.media.cover_upload import source_path
+            try:
+                source_path(_local_data_root(), body.get("cover_source_id"))
+            except ValueError:
+                return _cover_source_required_error()
         missing = await asyncio.to_thread(_missing_memory_component)
         if missing:
             return err(503, missing, {'error_code': missing, 'retryable': True})
@@ -5964,6 +6042,8 @@ async def route(
             try:
                 decision = _cover_request_route(body)
             except ValueError as exc:
+                if str(exc) == 'COVER_SOURCE_REQUIRED':
+                    return _cover_source_required_error()
                 return err(400, str(exc), {'error_code': str(exc)})
         else:
             decision = await _classify_managed_route(content, routes)
@@ -6370,13 +6450,16 @@ async def route(
         once = material.get("route_allow_once")
         video_once = material.get("route_video_once")
         material = {key: value for key, value in material.items() if key not in {"route_preview_token", "route_allow_once", "route_video_once"}}
+        if not isinstance(content, str) or not content.strip():
+            return err(400, 'INVALID_CONTENT', {'status': 'FAILED', 'error_code': 'INVALID_CONTENT'})
+        from runtime.ui_i18n import is_cover_composer_placeholder
+        if not material.get("cover_source_id") and is_cover_composer_placeholder(content):
+            return _cover_source_required_error()
         if material.get('original_output') is not None:
             try:
                 _original_request_route(material)
             except (ValueError, TypeError) as exc:
                 return err(400, str(exc), {'error_code': str(exc)})
-        if not isinstance(content, str) or not content.strip():
-            return err(400, 'INVALID_CONTENT', {'status': 'FAILED', 'error_code': 'INVALID_CONTENT'})
         duration = material.get("music_duration_seconds", VIDEO_REPLY_MUSIC_DURATION_SECONDS)
         if (
             isinstance(duration, bool)
@@ -6478,10 +6561,12 @@ async def route(
         # Clients that have not upgraded still cannot silently bypass a disabled route.
         if route_decision is None and material.get('original_output'):
             route_decision = _original_request_route(material)
-        if route_decision is None and material.get('cover_source_id'):
+        if route_decision is None and material.get('cover_source_id') is not None:
             try:
                 route_decision = _cover_request_route(material)
             except ValueError as exc:
+                if str(exc) == 'COVER_SOURCE_REQUIRED':
+                    return _cover_source_required_error()
                 return err(400, str(exc), {'error_code': str(exc)})
         if route_decision is None and video_reply_settings_store.routes_configured():
             route_decision = await _classify_managed_route(content, routes)
@@ -6549,6 +6634,8 @@ async def route(
                 except (OSError, wave.Error, EOFError):
                     raise ValueError("COVER_AUDIO_INVALID") from None
             except ValueError as exc:
+                if str(exc) == "COVER_SOURCE_REQUIRED":
+                    return _cover_source_required_error()
                 return err(400, str(exc), {"error_code": str(exc)})
         lid = str(uuid.uuid4())
         from runtime.remote_pipeline import enabled as remote_enabled
@@ -6646,6 +6733,19 @@ async def route(
                 "error_code": "LETTER_RESEND_NOT_ALLOWED",
                 "retryable": False,
             })
+        from runtime.ui_i18n import is_cover_composer_placeholder
+        original_material = original.get("material", {}) if isinstance(original.get("material"), dict) else {}
+        if not original_material.get("cover_source_id") and (
+            original.get("music_provider") == "ace_step_xl_cover"
+            or is_cover_composer_placeholder(original.get("content", ""))
+        ):
+            return _cover_source_required_error()
+        if original_material.get("cover_source_id") is not None:
+            from runtime.media.cover_upload import source_path
+            try:
+                source_path(_local_data_root(), original_material.get("cover_source_id"))
+            except ValueError:
+                return _cover_source_required_error()
         if original.get("error_code") == "MEMORY_UNAVAILABLE":
             try:
                 # A failed initializer has no outbox to retry. The explicit
@@ -6662,7 +6762,7 @@ async def route(
             "/toy/letter/send",
             {
                 "content": original.get("content", ""),
-                "material": {**original.get("material", {}), **{
+                "material": {**original_material, **{
                     key: value for key, value in (body.get('material') or {}).items()
                     if key in {'route_preview_token', 'route_allow_once', 'route_video_once'}
                 }},

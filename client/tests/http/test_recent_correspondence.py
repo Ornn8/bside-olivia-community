@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import pytest
@@ -352,7 +353,7 @@ asyncio.run(main())
     assert '自然关心、调侃或想念' in context
     assert '也能不同意、拒绝或暂时少说' in context
     assert '未被说明的个人经历保持未知' in context
-    assert '2026-' in context  # Native historical messages carry explicit times.
+    assert re.search(r'20\d\d-\d\d-\d\d', context)  # Native historical messages carry explicit times.
 
 
 @pytest.mark.parametrize('query, keep_reply', [
